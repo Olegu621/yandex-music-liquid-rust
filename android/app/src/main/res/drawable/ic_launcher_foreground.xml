@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Pure Liquid Glass Disc -->
+    <path
+        android:pathData="M54,54m-27,0a27,27 0,1 1,54 0a27,27 0,1 1,-54 0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="30"
+                android:startY="26"
+                android:endX="78"
+                android:endY="82"
+                android:type="linear">
+                <item android:color="#40FFFFFF" android:offset="0.0" />
+                <item android:color="#1AFFFFFF" android:offset="0.55" />
+                <item android:color="#2E38BDF8" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Yandex Music Signature Note -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M56.5,37v21.8c-1.5,-0.9 -3.3,-1.4 -5.2,-1.4 -5.4,0 -9.8,4.1 -9.8,9.2s4.4,9.2 9.8,9.2c5.4,0 9.7,-4.1 9.7,-9.2V46.6l9,-2.4V35l-13.5,2z" />
+</vector>
