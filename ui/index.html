@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#06070a" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='32' fill='%2306070a'/%3E%3Cpath fill='%2348a9ff' d='M36 16v22.5c-1.5-.9-3.2-1.4-5-1.4-5.2 0-9.4 4-9.4 9s4.2 9 9.4 9 9.4-4 9.4-9V25.5L49 23v-9l-13 2z'/%3E%3C/svg%3E" />
   <title>Яндекс Музыка</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -313,8 +314,24 @@
               <h3>Скачанные треки</h3>
               <div style="display:flex;align-items:center;gap:8px">
                 <span id="offline-meta" class="sec-muted">0</span>
+                <button id="btn-shuffle-offline" class="sec-action hidden">Перемешать</button>
                 <button id="btn-del-all-offline" class="sec-action hidden">Удалить все</button>
               </div>
+            </div>
+            <div class="col-filter-row" id="offline-filter-wrap">
+              <div class="lg lg-pill" style="border-radius:999px;flex:1">
+                <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
+                <div class="lg-body search-inner" style="padding:8px 14px">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" opacity="0.6"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                  <input id="offline-search-input" type="search" enterkeyhint="search" placeholder="Найти в скачанных" autocomplete="off" />
+                  <button id="btn-offline-search-clear" class="search-clear hidden" aria-label="Очистить">✕</button>
+                </div>
+              </div>
+            </div>
+            <div class="chip-wrap sort-row" id="offline-sort-row">
+              <button class="chip on" data-osort="newest">Недавние</button>
+              <button class="chip" data-osort="title">По названию</button>
+              <button class="chip" data-osort="artist">По артисту</button>
             </div>
             <div class="lg lg-list-card" style="border-radius:22px">
               <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
@@ -349,25 +366,31 @@
         </div>
       </div>
 
-      <!-- Bottom Dock: 999px Full Pill, 3 clean tabs (БЕЗ ДЕТЕЙ!) -->
-      <nav class="lg lg-pill bottom-dock" style="border-radius:999px" aria-label="Навигация">
-        <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
-        <div class="lg-body dock-grid has-indicator" id="dock-grid">
-          <div class="dock-indicator" id="dock-indicator" aria-hidden="true"></div>
-          <button class="dock-btn active" data-tab="home">
-            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M13 7v6.5a2 2 0 1 1-1.5-1.93V8.2L16 7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <span>Главная</span>
-          </button>
-          <button class="dock-btn" data-tab="search">
-            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <span>Обзор</span>
-          </button>
-          <button class="dock-btn" data-tab="collection">
-            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
-            <span>Коллекция</span>
-          </button>
+      <!-- Bottom Dock: 999px Full Pill, 3 clean tabs + iOS 26 Draggable Liquid Glass Lens! -->
+      <div class="dock-wrap" id="dock-wrap">
+        <nav class="lg lg-pill bottom-dock" style="border-radius:999px" aria-label="Навигация">
+          <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
+          <div class="lg-body dock-grid has-indicator" id="dock-grid">
+            <div class="dock-indicator" id="dock-indicator" aria-hidden="true"></div>
+            <button class="dock-btn active" data-tab="home">
+              <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M13 7v6.5a2 2 0 1 1-1.5-1.93V8.2L16 7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Главная</span>
+            </button>
+            <button class="dock-btn" data-tab="search">
+              <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <span>Обзор</span>
+            </button>
+            <button class="dock-btn" data-tab="collection">
+              <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
+              <span>Коллекция</span>
+            </button>
+          </div>
+        </nav>
+        <div id="dock-drag-lens" class="dock-drag-lens" aria-hidden="true">
+          <div class="ddl-lens"></div>
+          <div class="ddl-rim"></div>
         </div>
-      </nav>
+      </div>
     </div>
   </div>
 
@@ -421,9 +444,14 @@
 
       <!-- Mode 2: Synced Karaoke Lyrics -->
       <div id="fp-lyrics-view" class="fp-subpanel hidden" style="position:relative">
-        <div class="fp-subpanel-head">
+        <div class="fp-subpanel-head" style="align-items:center">
           <span id="lyrics-source-lbl">Текст песни</span>
-          <span class="sec-muted">Удерживайте строку, чтобы скопировать</span>
+          <div class="lyrics-tools">
+            <button id="btn-lyrics-minus" class="lyrics-mini-btn" aria-label="Сместить текст раньше">−0.5с</button>
+            <span id="lyrics-offset-val" class="lyrics-offset-lbl">0.0с</span>
+            <button id="btn-lyrics-plus" class="lyrics-mini-btn" aria-label="Сместить текст позже">+0.5с</button>
+            <button id="btn-lyrics-refresh" class="lyrics-mini-btn" aria-label="Обновить текст">↻</button>
+          </div>
         </div>
         <div id="lyrics-scroll" class="lyrics-scroll">
           <div class="empty-msg">Текст загружается…</div>
@@ -435,7 +463,10 @@
       <div id="fp-queue-view" class="fp-subpanel hidden">
         <div class="fp-subpanel-head" style="align-items:center">
           <span>Очередь · <strong id="queue-count-lbl">0</strong></span>
-          <button id="btn-queue-clear-upnext" class="sec-action" style="padding:4px 10px;font-size:0.72rem">Очистить далее</button>
+          <div style="display:flex;gap:6px;align-items:center">
+            <button id="btn-queue-save-pl" class="sec-action" style="padding:4px 10px;font-size:0.72rem">В плейлист</button>
+            <button id="btn-queue-clear-upnext" class="sec-action" style="padding:4px 10px;font-size:0.72rem">Очистить</button>
+          </div>
         </div>
         <div id="queue-list" class="queue-scroll track-list"></div>
       </div>
@@ -587,54 +618,122 @@
     </div>
   </div>
 
-  <!-- BOTTOM SHEET: PLAYER MENU (⋮) -->
+  <!-- BOTTOM SHEET: PLAYER MENU (⋮) — Compact Apple-Clean Layout -->
   <div id="player-menu-sheet" class="sheet">
     <div class="sheet-card">
       <div class="lg" style="border-radius:28px">
         <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
         <div class="lg-body sheet-inner">
           <div class="sheet-grab"></div>
-          <div class="sheet-head">
-            <h3 id="pmenu-title">Трек</h3>
-            <button id="btn-close-pmenu" class="sheet-close">✕</button>
+          <div class="sheet-track-head">
+            <img id="pmenu-cover" class="sheet-track-cover" alt="" />
+            <div class="sheet-track-meta">
+              <h3 id="pmenu-title">Трек</h3>
+              <div id="pmenu-artist-sub" class="sheet-track-sub">Яндекс Музыка</div>
+            </div>
+            <button id="btn-close-pmenu" class="sheet-close" aria-label="Закрыть">✕</button>
           </div>
-          <div class="menu-list">
-            <button id="pmenu-vibe-track" class="menu-row"><span>Моя волна по треку</span><span>✦</span></button>
-            <button id="pmenu-add-pl" class="menu-row"><span>Добавить в плейлист</span><span>＋</span></button>
-            <button id="pmenu-artist" class="menu-row"><span>Перейти к исполнителю</span><span>›</span></button>
-            <button id="pmenu-album" class="menu-row"><span>Перейти к альбому</span><span>›</span></button>
-            <button id="pmenu-download" class="menu-row"><span>Скачать офлайн</span><span>⬇</span></button>
-            <button id="pmenu-share" class="menu-row"><span>Поделиться</span><span>↗</span></button>
-            <button id="pmenu-sleep" class="menu-row"><span>Таймер сна</span><span id="pmenu-sleep-val">Выкл</span></button>
-            <button id="pmenu-eq" class="menu-row"><span>Эквалайзер и настройки</span><span>›</span></button>
+          <div class="sheet-quick-grid">
+            <button id="pmenu-add-pl" class="sheet-tile">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+              <span>Плейлист</span>
+            </button>
+            <button id="pmenu-download" class="sheet-tile">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>Скачать</span>
+            </button>
+            <button id="pmenu-share" class="sheet-tile">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+              <span>Поделиться</span>
+            </button>
+            <button id="pmenu-sleep" class="sheet-tile">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+              <span id="pmenu-sleep-val">Сон</span>
+            </button>
+          </div>
+          <div class="sheet-nav-grid" id="pmenu-nav-grid">
+            <button id="pmenu-artist" class="sheet-nav-pill">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+              <span>Исполнитель</span>
+            </button>
+            <button id="pmenu-album" class="sheet-nav-pill">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></svg>
+              <span>Альбом</span>
+            </button>
+          </div>
+          <div class="sheet-group">
+            <button id="pmenu-vibe-track" class="sheet-group-row">
+              <span class="sg-left"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z"/></svg>Моя волна по треку</span>
+              <span class="sg-chev">›</span>
+            </button>
+            <button id="pmenu-eq" class="sheet-group-row">
+              <span class="sg-left"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2" fill="currentColor"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2" fill="currentColor"/></svg>Эквалайзер и настройки</span>
+              <span class="sg-chev">›</span>
+            </button>
           </div>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- BOTTOM SHEET: TRACK CONTEXT MENU (⋮ on any track row) -->
+  <!-- BOTTOM SHEET: TRACK CONTEXT MENU (⋮) — Compact Apple-Clean Layout -->
   <div id="track-menu-sheet" class="sheet">
     <div class="sheet-card">
       <div class="lg" style="border-radius:28px">
         <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
         <div class="lg-body sheet-inner">
           <div class="sheet-grab"></div>
-          <div class="sheet-head">
-            <h3 id="tmenu-title">Трек</h3>
-            <button id="btn-close-tmenu" class="sheet-close">✕</button>
+          <div class="sheet-track-head">
+            <img id="tmenu-cover" class="sheet-track-cover" alt="" />
+            <div class="sheet-track-meta">
+              <h3 id="tmenu-title">Трек</h3>
+              <div id="tmenu-artist-sub" class="sheet-track-sub">Исполнитель</div>
+            </div>
+            <button id="btn-close-tmenu" class="sheet-close" aria-label="Закрыть">✕</button>
           </div>
-          <div class="menu-list">
-            <button id="tmenu-play-next" class="menu-row"><span>Играть следующим</span><span>↳</span></button>
-            <button id="tmenu-add-queue" class="menu-row"><span>Добавить в конец очереди</span><span>＋</span></button>
-            <button id="tmenu-vibe" class="menu-row"><span>Волна по этому треку</span><span>✦</span></button>
-            <button id="tmenu-add-pl" class="menu-row"><span>Добавить в плейлист</span><span>♫</span></button>
-            <button id="tmenu-artist" class="menu-row"><span>Перейти к исполнителю</span><span>›</span></button>
-            <button id="tmenu-album" class="menu-row"><span>Перейти к альбому</span><span>›</span></button>
-            <button id="tmenu-download" class="menu-row"><span>Скачать офлайн</span><span>⬇</span></button>
-            <button id="tmenu-share" class="menu-row"><span>Поделиться</span><span>↗</span></button>
-            <button id="tmenu-dislike" class="menu-row"><span>Не нравится</span><span>✕</span></button>
-            <button id="tmenu-remove-pl" class="menu-row hidden" style="color:#fca5a5"><span>Убрать из плейлиста</span><span>✕</span></button>
+          <div class="sheet-quick-grid">
+            <button id="tmenu-play-next" class="sheet-tile">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 5l7 5-7 5V5z"/><line x1="15" y1="7" x2="21" y2="7"/><line x1="15" y1="12" x2="21" y2="12"/><line x1="15" y1="17" x2="21" y2="17"/></svg>
+              <span>Далее</span>
+            </button>
+            <button id="tmenu-add-pl" class="sheet-tile">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+              <span>Плейлист</span>
+            </button>
+            <button id="tmenu-download" class="sheet-tile">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>Скачать</span>
+            </button>
+            <button id="tmenu-share" class="sheet-tile">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+              <span>Поделиться</span>
+            </button>
+          </div>
+          <div class="sheet-nav-grid" id="tmenu-nav-grid">
+            <button id="tmenu-artist" class="sheet-nav-pill">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+              <span>Исполнитель</span>
+            </button>
+            <button id="tmenu-album" class="sheet-nav-pill">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></svg>
+              <span>Альбом</span>
+            </button>
+          </div>
+          <div class="sheet-group">
+            <button id="tmenu-vibe" class="sheet-group-row">
+              <span class="sg-left"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z"/></svg>Волна по этому треку</span>
+              <span class="sg-chev">›</span>
+            </button>
+            <button id="tmenu-add-queue" class="sheet-group-row">
+              <span class="sg-left"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="15" y2="6"/><line x1="3" y1="12" x2="15" y2="12"/><line x1="3" y1="18" x2="11" y2="18"/><path d="M18 14v6M15 17h6"/></svg>В конец очереди</span>
+              <span class="sg-chev">›</span>
+            </button>
+            <button id="tmenu-dislike" class="sheet-group-row sg-danger">
+              <span class="sg-left"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm7-13h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17"/></svg>Не нравится</span>
+            </button>
+            <button id="tmenu-remove-pl" class="sheet-group-row sg-danger hidden">
+              <span class="sg-left"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>Убрать из плейлиста</span>
+            </button>
           </div>
         </div>
       </div>
@@ -728,7 +827,7 @@
             <input type="checkbox" id="opt-wifi-dl" class="ym-switch" />
           </label>
           <label class="s-row">
-            <div><div class="s-lbl">Нормализация громкости</div><div class="s-hint">Выравнивает тихие треки через LoudnessEnhancer</div></div>
+            <div><div class="s-lbl">Нормализация громкости</div><div class="s-hint">Автоматически выравнивает тихие треки</div></div>
             <input type="checkbox" id="opt-loudness" class="ym-switch" />
           </label>
           <div class="sheet-label" style="margin-top:4px">Плавный переход треков</div>
@@ -750,15 +849,22 @@
         <div class="lg-body s-inner">
           <div class="s-title">Производительность и устройство</div>
           <div id="eco-suggest-banner" class="notice-pill hidden" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <span>Обнаружено ≤4 ГБ ОЗУ — Эко-режим ускорит интерфейс и сбережёт заряд.</span>
-            <button id="btn-enable-eco-fast" class="sec-action" style="flex-shrink:0">Включить</button>
+            <span>Обнаружено ≤4 ГБ ОЗУ — режимы «Авто» или «Лайт/Эко» ускорят интерфейс до 120 FPS.</span>
+            <button id="btn-enable-eco-fast" class="sec-action" style="flex-shrink:0">Эко</button>
+          </div>
+          <div class="sheet-label" style="margin-top:0">Режим графики (120 Гц адаптация)</div>
+          <div class="chip-wrap" id="opt-graphics-mode" style="margin-bottom:8px">
+            <button class="chip on" data-gmode="auto">Авто</button>
+            <button class="chip" data-gmode="max">Макс</button>
+            <button class="chip" data-gmode="lite">Лайт</button>
+            <button class="chip" data-gmode="eco">Эко</button>
           </div>
           <label class="s-row">
             <div><div class="s-lbl">Эко-режим (макс. FPS и батарея)</div><div class="s-hint">Отключает живое преломление и анимации фона — идеально для слабых GPU</div></div>
             <input type="checkbox" id="opt-eco-mode" class="ym-switch" />
           </label>
           <label class="s-row">
-            <div><div class="s-lbl">Виброотклик нажатий</div><div class="s-hint">Учитывает системные настройки MIUI</div></div>
+            <div><div class="s-lbl">Виброотклик нажатий</div><div class="s-hint">Учитывает системные настройки устройства</div></div>
             <input type="checkbox" id="opt-haptics" class="ym-switch" checked />
           </label>
           <label class="s-row">
@@ -770,7 +876,7 @@
             <input type="checkbox" id="opt-sd-card" class="ym-switch" />
           </label>
           <div class="btn-row" id="row-battery-opt">
-            <button id="btn-battery-opt" class="ym-btn-ghost full-w">Фоновая работа (MIUI / Батарея)</button>
+            <button id="btn-battery-opt" class="ym-btn-ghost full-w">Работа в фоне (батарея)</button>
           </div>
         </div>
       </div>
@@ -784,7 +890,7 @@
             <button id="btn-reset-glass" class="sec-action" style="text-transform:none;letter-spacing:0">Сбросить</button>
           </div>
           <div class="slider-block">
-            <div class="slider-top"><span>Искажение по краям (Снеллиус)</span><span id="val-edge">39</span></div>
+            <div class="slider-top"><span>Искажение по краям</span><span id="val-edge">39</span></div>
             <input type="range" id="opt-glass-edge" min="0" max="80" step="1" value="39" class="ym-range" />
           </div>
           <div class="slider-block">
@@ -856,7 +962,7 @@
           <div class="about-row">
             <div>
               <div class="s-lbl">Яндекс Музыка</div>
-              <div class="s-hint">Rust Native Engine · v1.0.2</div>
+              <div class="s-hint">Rust Native Engine · v1.0.3</div>
             </div>
             <button id="btn-author-link" class="author-pill">Olegu621 · GitHub</button>
           </div>
@@ -866,7 +972,8 @@
             <button id="btn-backup-import" class="ym-btn-ghost">Восстановить</button>
           </div>
           <div class="btn-row" style="margin-top:8px">
-            <button id="btn-releases-link" class="ym-btn-ghost full-w">Проверить обновления (GitHub)</button>
+            <button id="btn-copy-diag" class="ym-btn-ghost">Лог диагностики</button>
+            <button id="btn-releases-link" class="ym-btn-ghost">Обновления</button>
           </div>
         </div>
       </div>

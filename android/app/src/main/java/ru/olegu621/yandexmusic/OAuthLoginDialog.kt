@@ -110,10 +110,16 @@ class OAuthLoginDialog(
             )
         }
 
+        val statusBarPx = try {
+            val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
+            if (resId > 0) context.resources.getDimensionPixelSize(resId) else dp(28)
+        } catch (_: Throwable) {
+            dp(28)
+        }
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(36), dp(14), dp(12))
+            setPadding(dp(16), statusBarPx + dp(10), dp(14), dp(12))
             setBackgroundColor(Color.parseColor("#0E1118"))
         }
 
@@ -175,6 +181,7 @@ class OAuthLoginDialog(
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 databaseEnabled = true
+                allowFileAccess = false
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 userAgentString = CHROME_MOBILE_UA
@@ -235,6 +242,7 @@ class OAuthLoginDialog(
         try {
             webView?.let { wv ->
                 wv.stopLoading()
+                wv.clearCache(true)
                 (wv.parent as? ViewGroup)?.removeView(wv)
                 wv.destroy()
             }

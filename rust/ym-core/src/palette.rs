@@ -1,30 +1,48 @@
 use crate::models::ColorPalette;
 use image::imageops::FilterType;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use tokio::sync::RwLock;
 
-/// Extracts a rich 4-color Liquid Glass aura palette from album cover bytes.
+const MAX_PALETTES: usize = 192;
+
+/// Extracts a rich 4-color Liquid Glass aura palette from album cover bytes with bounded LRU cache.
 pub struct PaletteCache {
-    cache: RwLock<HashMap<String, ColorPalette>>,
+    cache: RwLock<(HashMap<String, ColorPalette>, VecDeque<String>)>,
 }
 
 impl PaletteCache {
     pub fn new() -> Self {
         Self {
-            cache: RwLock::new(HashMap::new()),
+            cache: RwLock::new((HashMap::new(), VecDeque::new())),
         }
     }
 
     pub async fn get(&self, key: &str) -> Option<ColorPalette> {
-        self.cache.read().await.get(key).cloned()
+        self.cache.read().await.0.get(key).cloned()
     }
 
     pub async fn insert(&self, key: String, palette: ColorPalette) {
-        let mut map = self.cache.write().await;
-        if map.len() > 256 {
-            map.clear();
+        let mut guard = self.cache.write().await;
+        let (ref mut map, ref mut lru) = *guard;
+        if map.contains_key(&key) {
+            map.insert(key, palette);
+            return;
         }
+        while map.len() >= MAX_PALETTES {
+            if let Some(old) = lru.pop_front() {
+                map.remove(&old);
+            } else {
+                break;
+            }
+        }
+        lru.push_back(key.clone());
         map.insert(key, palette);
+    }
+
+    pub async fn clear(&self) {
+        let mut guard = self.cache.write().await;
+        guard.0.clear();
+        guard.1.clear();
     }
 }
 

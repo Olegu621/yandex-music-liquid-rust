@@ -76,25 +76,45 @@ pub enum DevicePollResult {
 
 pub struct YandexMusicClient {
     http: Client,
+    stream_http: Client,
     clean_cover_cache: RwLock<HashMap<String, String>>,
 }
 
 impl YandexMusicClient {
     pub fn new() -> Self {
         let http = Client::builder()
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(18))
+            .connect_timeout(Duration::from_secs(8))
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(6)
+            .pool_idle_timeout(Duration::from_secs(30))
             .user_agent(DESKTOP_USER_AGENT)
             .build()
-            .expect("Failed to construct reqwest client");
+            .expect("Failed to construct reqwest API client");
+        // Separate streaming/download client with NO total request timeout (only connect + read),
+        // so 50 MB FLAC tracks on 3G/4G never abort mid-download at 20s!
+        let stream_http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(20))
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(30))
+            .user_agent(DESKTOP_USER_AGENT)
+            .build()
+            .expect("Failed to construct reqwest streaming client");
         Self {
             http,
+            stream_http,
             clean_cover_cache: RwLock::new(HashMap::new()),
         }
     }
 
     pub fn http(&self) -> &Client {
         &self.http
+    }
+
+    pub fn stream_http(&self) -> &Client {
+        &self.stream_http
     }
 
     fn build_headers(&self, token: Option<&str>) -> header::HeaderMap {
@@ -124,23 +144,56 @@ impl YandexMusicClient {
         } else {
             format!("{}{}", API_BASE, path)
         };
-        let resp = self
-            .http
-            .get(&url)
-            .headers(self.build_headers(token))
-            .send()
-            .await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            return Err(ApiError::Status(
-                status.as_u16(),
-                text.chars().take(240).collect(),
-            ));
+        let mut last_err: Option<ApiError> = None;
+        for attempt in 0..2 {
+            let send_res = self
+                .http
+                .get(&url)
+                .headers(self.build_headers(token))
+                .send()
+                .await;
+            let resp = match send_res {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = Some(ApiError::Http(e));
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    break;
+                }
+            };
+            let status = resp.status();
+            let text = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    last_err = Some(ApiError::Http(e));
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    break;
+                }
+            };
+            if status.is_server_error() && attempt == 0 {
+                last_err = Some(ApiError::Status(
+                    status.as_u16(),
+                    text.chars().take(240).collect(),
+                ));
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(ApiError::Status(
+                    status.as_u16(),
+                    text.chars().take(240).collect(),
+                ));
+            }
+            let val: Value =
+                serde_json::from_str(&text).map_err(|e| ApiError::Parse(e.to_string()))?;
+            return Ok(unwrap_result(val));
         }
-        let val: Value =
-            serde_json::from_str(&text).map_err(|e| ApiError::Parse(e.to_string()))?;
-        Ok(unwrap_result(val))
+        Err(last_err.unwrap_or_else(|| ApiError::Parse("Request failed".into())))
     }
 
     async fn post_form(
@@ -1456,15 +1509,38 @@ impl YandexMusicClient {
         track_id: &str,
         album_id: Option<&str>,
     ) -> Result<i64, ApiError> {
-        let clean = clean_track_id(track_id);
-        let mut tr_obj = serde_json::json!({ "id": clean });
-        if let Some(aid) = album_id.filter(|s| !s.is_empty()) {
-            tr_obj["albumId"] = Value::String(aid.to_string());
+        let items = vec![(track_id.to_string(), album_id.map(|s| s.to_string()))];
+        self.add_tracks_to_playlist(token, uid, kind, revision, &items)
+            .await
+    }
+
+    pub async fn add_tracks_to_playlist(
+        &self,
+        token: &str,
+        uid: u64,
+        kind: &str,
+        revision: i64,
+        items: &[(String, Option<String>)],
+    ) -> Result<i64, ApiError> {
+        if items.is_empty() {
+            return Ok(revision);
         }
+        let tracks_json: Vec<Value> = items
+            .iter()
+            .take(150)
+            .map(|(tid, aid)| {
+                let clean = clean_track_id(tid);
+                let mut tr_obj = serde_json::json!({ "id": clean });
+                if let Some(a) = aid.as_deref().filter(|s| !s.is_empty()) {
+                    tr_obj["albumId"] = Value::String(a.to_string());
+                }
+                tr_obj
+            })
+            .collect();
         let diff = serde_json::json!([{
             "op": "insert",
             "at": 0,
-            "tracks": [tr_obj]
+            "tracks": tracks_json
         }])
         .to_string();
         let rev_str = revision.max(1).to_string();

@@ -26,6 +26,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
@@ -75,6 +76,7 @@ class AudioPlaybackService : Service() {
         )
         fun onTransportAction(action: String)
         fun onNativeTrackSwitch(trackId: String, queueIndex: Int, liked: Boolean)
+        fun onNativeQueueSynced(queueJson: String, queueIndex: Int)
         fun onNativeLikeChanged(trackId: String, liked: Boolean)
         fun onPlaybackError(message: String)
         fun onSleepTimerUpdate(remainingSec: Int)
@@ -86,16 +88,27 @@ class AudioPlaybackService : Service() {
 
     private val binder = LocalBinder()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val ioExecutor = Executors.newFixedThreadPool(2)
+    private val ioExecutor = Executors.newFixedThreadPool(2) { r ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            r.run()
+        }, "ym-audio-io")
+    }
 
     private var listener: PlaybackListener? = null
     @Volatile
     private var uiActive: Boolean = false
     private var mediaPlayer: MediaPlayer? = null
     private var nextMediaPlayer: MediaPlayer? = null
+    private var preparingNextPlayer: MediaPlayer? = null
+    private var nextIsPrepared: Boolean = false
     private var nextPreparedTrackId: String = ""
     private var nextPreparedIndex: Int = -1
     private var nextPreparedGen: Long = -1L
+    private var pendingGaplessRunnable: Runnable? = null
+    private var nativeQueueDirty: Boolean = false
+    private var lastKnownPosMs: Long = 0L
+    private var retriedSameTrack: Boolean = false
 
     private var equalizer: Equalizer? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
@@ -232,6 +245,8 @@ class AudioPlaybackService : Service() {
                 tickerRunning = false
                 return
             }
+            val pos = try { mp?.currentPosition?.toLong() ?: 0L } catch (_: Exception) { 0L }
+            if (pos > 0L) lastKnownPosMs = pos
             notifyState()
             mainHandler.postDelayed(this, 500L)
         }
@@ -300,6 +315,10 @@ class AudioPlaybackService : Service() {
         if (!uiActive) {
             stopProgressTicker()
         } else {
+            if (nativeQueueDirty && queue.isNotEmpty()) {
+                nativeQueueDirty = false
+                l?.onNativeQueueSynced(serializeQueueJson(), queueIndex)
+            }
             if (currentTrackId.isNotEmpty()) {
                 l?.onNativeTrackSwitch(currentTrackId, queueIndex, currentLiked)
             }
@@ -544,8 +563,25 @@ class AudioPlaybackService : Service() {
                         mainHandler.post {
                             if (newSid.isNotEmpty()) vibeSessionId = newSid
                             val existing = queue.map { it.id }.toHashSet()
+                            var added = false
                             for (item in fresh) {
-                                if (existing.add(item.id)) queue.add(item)
+                                if (existing.add(item.id)) {
+                                    queue.add(item)
+                                    added = true
+                                }
+                            }
+                            if (queue.size > 150 && queueIndex > 30) {
+                                val drop = queueIndex - 20
+                                queue = queue.subList(drop, queue.size).toMutableList()
+                                queueIndex -= drop
+                                added = true
+                            }
+                            if (added) {
+                                nativeQueueDirty = true
+                                if (uiActive) {
+                                    nativeQueueDirty = false
+                                    listener?.onNativeQueueSynced(serializeQueueJson(), queueIndex)
+                                }
                             }
                         }
                     }
@@ -573,7 +609,94 @@ class AudioPlaybackService : Service() {
         playQueueIndexNatively(nextIdx)
     }
 
-    private fun playQueueIndexNatively(targetIdx: Int) {
+    private fun serializeQueueJson(): String {
+        val arr = JSONArray()
+        for (q in queue) {
+            val coverUri = q.coverUrl.substringAfter("/cover/600x600/", "")
+            val o = JSONObject().apply {
+                put("id", q.id)
+                put("title", q.title)
+                put("durationMs", q.durationMs)
+                put("liked", q.liked)
+                if (coverUri.isNotEmpty()) put("coverUri", coverUri)
+                put("artists", JSONArray().put(JSONObject().put("name", q.artist)))
+                if (q.album.isNotEmpty()) {
+                    put("albums", JSONArray().put(JSONObject().put("title", q.album)))
+                }
+            }
+            arr.put(o)
+        }
+        return arr.toString()
+    }
+
+    private fun recordTrackStartNatively(tr: QueueTrack, targetIdx: Int) {
+        val base = engineBaseUrl
+        if (base.isEmpty()) return
+        val net = detectNetworkHint()
+        val nextId = if (targetIdx + 1 < queue.size) queue[targetIdx + 1].id else null
+        val sendVibe = vibeMode
+        val sid = vibeSessionId
+        ioExecutor.execute {
+            // 1) Prefetch next track to disk cache
+            if (!nextId.isNullOrEmpty()) {
+                try {
+                    val pfConn = (URL("$base/api/prefetch/$nextId?net=$net")
+                        .openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 3000
+                        readTimeout = 3000
+                    }
+                    pfConn.responseCode
+                    pfConn.disconnect()
+                } catch (_: Exception) {}
+            }
+            // 2) Record track in persistent listening history
+            try {
+                val coverUri = tr.coverUrl.substringAfter("/cover/600x600/", "")
+                val body = JSONObject().apply {
+                    put("id", tr.id)
+                    put("title", tr.title)
+                    put("durationMs", tr.durationMs)
+                    put("liked", tr.liked)
+                    if (coverUri.isNotEmpty()) put("coverUri", coverUri)
+                    put("artists", JSONArray().put(JSONObject().put("name", tr.artist)))
+                    if (tr.album.isNotEmpty()) put("albums", JSONArray().put(JSONObject().put("title", tr.album)))
+                }.toString()
+                val hConn = (URL("$base/api/history").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    connectTimeout = 3000
+                    readTimeout = 3000
+                }
+                hConn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                hConn.responseCode
+                hConn.disconnect()
+            } catch (_: Exception) {}
+            // 3) Send Rotor/Vibe trackStarted feedback so recommendations stay fresh in background
+            if (sendVibe) {
+                try {
+                    val fb = JSONObject().apply {
+                        if (sid.isNotEmpty()) put("sessionId", sid)
+                        put("feedbackType", "trackStarted")
+                        put("trackId", tr.id)
+                    }.toString()
+                    val vConn = (URL("$base/api/vibe/feedback").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json")
+                        connectTimeout = 4000
+                        readTimeout = 4000
+                    }
+                    vConn.outputStream.use { it.write(fb.toByteArray(Charsets.UTF_8)) }
+                    vConn.responseCode
+                    vConn.disconnect()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun playQueueIndexNatively(targetIdx: Int, resumeAtMs: Long = 0L) {
         if (targetIdx !in queue.indices) return
         queueIndex = targetIdx
         val tr = queue[targetIdx]
@@ -590,8 +713,13 @@ class AudioPlaybackService : Service() {
         currentArtist = tr.artist
         currentArt = null
         expectedDurationMs = tr.durationMs
+        if (resumeAtMs <= 0L) {
+            lastKnownPosMs = 0L
+            retriedSameTrack = false
+        }
         updateMediaSessionAndNotification()
         maybeRefillVibeNatively()
+        recordTrackStartNatively(tr, targetIdx)
 
         val net = detectNetworkHint()
         ioExecutor.execute {
@@ -621,22 +749,9 @@ class AudioPlaybackService : Service() {
                 val dur = if (isPreview) 30_000L else tr.durationMs
                 val fullStream = if (streamRel.startsWith("http")) streamRel else "$base$streamRel"
 
-                if (targetIdx + 1 < queue.size) {
-                    try {
-                        val pfConn = (URL("$base/api/prefetch/${queue[targetIdx + 1].id}?net=$net")
-                            .openConnection() as HttpURLConnection).apply {
-                            requestMethod = "POST"
-                            connectTimeout = 3000
-                            readTimeout = 3000
-                        }
-                        pfConn.responseCode
-                        pfConn.disconnect()
-                    } catch (_: Exception) {}
-                }
-
                 mainHandler.post {
                     if (gen != playGeneration) return@post
-                    playStreamInternal(tr.id, fullStream, tr.title, tr.artist, tr.album, tr.coverUrl, dur, tr.liked, gen)
+                    playStreamInternal(tr.id, fullStream, tr.title, tr.artist, tr.album, tr.coverUrl, dur, tr.liked, gen, resumeAtMs)
                     if (uiActive) {
                         listener?.onNativeTrackSwitch(tr.id, queueIndex, tr.liked)
                     }
@@ -654,7 +769,7 @@ class AudioPlaybackService : Service() {
 
     /**
      * Pre-prepares the next track in a secondary MediaPlayer and binds `setNextMediaPlayer`
-     * for true 0.0ms gapless playback transitions (when crossfade == 0 and repeat != "one").
+     * ONLY after `OnPreparedListener` fires — fixes gapless race condition on short tracks/skips!
      */
     private fun scheduleGaplessNext(expectedGen: Long) {
         if (crossfadeMs > 0 || repeatMode == "one" || engineBaseUrl.isEmpty()) return
@@ -664,15 +779,15 @@ class AudioPlaybackService : Service() {
             else -> return
         }
         val nextTrack = queue[nextIdx]
-        if (nextPreparedTrackId == nextTrack.id && nextPreparedGen == expectedGen && nextMediaPlayer != null) {
+        if (nextPreparedTrackId == nextTrack.id && nextPreparedGen == expectedGen && (nextIsPrepared || preparingNextPlayer != null)) {
             return
         }
         releaseNextPlayer()
         val base = engineBaseUrl
         val net = detectNetworkHint()
 
-        mainHandler.postDelayed({
-            if (expectedGen != playGeneration || !isPrepared || mediaPlayer == null) return@postDelayed
+        val task = Runnable {
+            if (expectedGen != playGeneration || !isPrepared || mediaPlayer == null) return@Runnable
             ioExecutor.execute {
                 try {
                     val conn = (URL("$base/api/stream-meta/${nextTrack.id}?net=$net")
@@ -690,8 +805,12 @@ class AudioPlaybackService : Service() {
                     val url = if (rel.startsWith("http")) rel else "$base$rel"
 
                     mainHandler.post {
-                        if (expectedGen != playGeneration || !isPrepared || mediaPlayer == null) return@post
+                        if (expectedGen != playGeneration || !isPrepared || mediaPlayer == null || repeatMode == "one") return@post
                         releaseNextPlayer()
+                        nextPreparedTrackId = nextTrack.id
+                        nextPreparedIndex = nextIdx
+                        nextPreparedGen = expectedGen
+                        nextIsPrepared = false
                         val nmp = MediaPlayer().apply {
                             setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
                             setAudioAttributes(
@@ -703,24 +822,30 @@ class AudioPlaybackService : Service() {
                             setOnPreparedListener { readyNext ->
                                 if (expectedGen != playGeneration || mediaPlayer == null || repeatMode == "one") {
                                     try { readyNext.release() } catch (_: Exception) {}
+                                    if (preparingNextPlayer === readyNext) preparingNextPlayer = null
                                     return@setOnPreparedListener
                                 }
                                 try {
                                     mediaPlayer?.setNextMediaPlayer(readyNext)
+                                    preparingNextPlayer = null
                                     nextMediaPlayer = readyNext
+                                    nextIsPrepared = true
                                     nextPreparedTrackId = nextTrack.id
                                     nextPreparedIndex = nextIdx
                                     nextPreparedGen = expectedGen
                                 } catch (_: Exception) {
                                     try { readyNext.release() } catch (_: Exception) {}
+                                    if (preparingNextPlayer === readyNext) preparingNextPlayer = null
+                                    nextMediaPlayer = null
+                                    nextIsPrepared = false
                                 }
                             }
                             setOnErrorListener { mpErr, _, _ ->
                                 try { mpErr.release() } catch (_: Exception) {}
-                                if (nextMediaPlayer === mpErr) {
-                                    nextMediaPlayer = null
-                                    nextPreparedTrackId = ""
-                                }
+                                if (preparingNextPlayer === mpErr) preparingNextPlayer = null
+                                if (nextMediaPlayer === mpErr) nextMediaPlayer = null
+                                nextIsPrepared = false
+                                nextPreparedTrackId = ""
                                 true
                             }
                             try {
@@ -728,22 +853,21 @@ class AudioPlaybackService : Service() {
                                 prepareAsync()
                             } catch (_: Exception) {
                                 try { release() } catch (_: Exception) {}
+                                preparingNextPlayer = null
+                                nextPreparedTrackId = ""
                             }
                         }
-                        // Hold reference only after prepared or via nextMediaPlayer cleanup
-                        if (nextMediaPlayer == null && nextPreparedTrackId.isEmpty()) {
-                            nextMediaPlayer = nmp
-                            nextPreparedTrackId = nextTrack.id
-                            nextPreparedIndex = nextIdx
-                            nextPreparedGen = expectedGen
-                        }
+                        preparingNextPlayer = nmp
                     }
                 } catch (_: Exception) {}
             }
-        }, 1600L)
+        }
+        pendingGaplessRunnable = task
+        mainHandler.postDelayed(task, 1400L)
     }
 
     private fun promoteGaplessNext(): Boolean {
+        if (!nextIsPrepared) return false
         val nmp = nextMediaPlayer ?: return false
         val idx = nextPreparedIndex
         if (idx !in queue.indices || repeatMode == "one") {
@@ -756,9 +880,13 @@ class AudioPlaybackService : Service() {
         // Detach old player without touching the already-started gapless next player
         val oldMp = mediaPlayer
         nextMediaPlayer = null
+        preparingNextPlayer = null
+        nextIsPrepared = false
         nextPreparedTrackId = ""
         nextPreparedIndex = -1
         nextPreparedGen = -1L
+        pendingGaplessRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingGaplessRunnable = null
 
         try { oldMp?.release() } catch (_: Exception) {}
 
@@ -770,10 +898,13 @@ class AudioPlaybackService : Service() {
         currentAlbum = tr.album
         currentLiked = tr.liked
         currentArt = null
-        expectedDurationMs = tr.durationMs
+        val realDur = try { nmp.duration.toLong() } catch (_: Exception) { 0L }
+        expectedDurationMs = if (realDur > 0L) realDur else tr.durationMs
         isPrepared = true
         isBuffering = false
         consecutiveErrors = 0
+        lastKnownPosMs = 0L
+        retriedSameTrack = false
 
         nmp.setOnCompletionListener {
             if (gen != playGeneration) return@setOnCompletionListener
@@ -781,16 +912,7 @@ class AudioPlaybackService : Service() {
         }
         nmp.setOnErrorListener { _, what, extra ->
             if (gen != playGeneration) return@setOnErrorListener true
-            isPrepared = false
-            isBuffering = false
-            stopProgressTicker()
-            notifyState()
-            if (uiActive && listener != null) {
-                listener?.onPlaybackError("Ошибка аудио ($what/$extra)")
-            } else if (consecutiveErrors < 3) {
-                consecutiveErrors++
-                advanceNativeQueue(+1)
-            }
+            handlePlayerError(gen, what, extra)
             true
         }
 
@@ -804,15 +926,50 @@ class AudioPlaybackService : Service() {
             listener?.onNativeTrackSwitch(tr.id, queueIndex, tr.liked)
         }
         loadArtworkAsync(tr.coverUrl, gen)
+        recordTrackStartNatively(tr, idx)
         maybeRefillVibeNatively()
         scheduleGaplessNext(gen)
         return true
     }
 
+    private fun handlePlayerError(gen: Long, what: Int, extra: Int) {
+        val savedPos = try {
+            val p = mediaPlayer?.currentPosition?.toLong() ?: 0L
+            if (p > 0L) p else lastKnownPosMs
+        } catch (_: Exception) {
+            lastKnownPosMs
+        }
+        isPrepared = false
+        isBuffering = false
+        stopProgressTicker()
+
+        // Tunnel / 4G drop single-retry recovery: resume the SAME track at saved position before skipping!
+        if (!retriedSameTrack && savedPos > 2000L && queueIndex in queue.indices && engineBaseUrl.isNotEmpty()) {
+            retriedSameTrack = true
+            isBuffering = true
+            notifyState()
+            val retryIdx = queueIndex
+            mainHandler.postDelayed({
+                if (gen == playGeneration) {
+                    playQueueIndexNatively(retryIdx, savedPos)
+                }
+            }, 900L)
+            return
+        }
+
+        notifyState()
+        if (uiActive && listener != null) {
+            listener?.onPlaybackError("Ошибка аудио ($what/$extra)")
+        } else if (consecutiveErrors < 3) {
+            consecutiveErrors++
+            advanceNativeQueue(+1)
+        }
+    }
+
     private fun onTrackCompleted(gen: Long) {
         if (gen != playGeneration) return
-        // If gapless nextMediaPlayer was already chained and started by Android, promote it cleanly!
-        if (nextMediaPlayer != null && nextPreparedGen == gen && repeatMode != "one") {
+        // If gapless nextMediaPlayer was already prepared & chained, promote it cleanly!
+        if (nextIsPrepared && nextMediaPlayer != null && nextPreparedGen == gen && repeatMode != "one") {
             if (promoteGaplessNext()) return
         }
         stopProgressTicker()
@@ -873,7 +1030,8 @@ class AudioPlaybackService : Service() {
         coverUrl: String,
         durationMs: Long,
         liked: Boolean,
-        gen: Long
+        gen: Long,
+        resumeAtMs: Long = 0L
     ) {
         currentTrackId = trackId
         currentTitle = title
@@ -885,6 +1043,10 @@ class AudioPlaybackService : Service() {
         isPrepared = false
         isBuffering = true
         pausedByTransientFocus = false
+        if (resumeAtMs <= 0L) {
+            lastKnownPosMs = 0L
+            retriedSameTrack = false
+        }
 
         requestAudioFocus()
         releasePlayer()
@@ -907,6 +1069,9 @@ class AudioPlaybackService : Service() {
                 consecutiveErrors = 0
                 attachAudioEffects(player.audioSessionId)
                 applyPlaybackSpeed(player)
+                if (resumeAtMs > 1000L) {
+                    try { player.seekTo(resumeAtMs.toInt()) } catch (_: Exception) {}
+                }
                 player.start()
                 fadeInPlayer(player)
                 updateMediaSessionAndNotification()
@@ -917,16 +1082,7 @@ class AudioPlaybackService : Service() {
             setOnCompletionListener { onTrackCompleted(gen) }
             setOnErrorListener { _, what, extra ->
                 if (gen != playGeneration) return@setOnErrorListener true
-                isPrepared = false
-                isBuffering = false
-                stopProgressTicker()
-                notifyState()
-                if (uiActive && listener != null) {
-                    listener?.onPlaybackError("Ошибка аудио ($what/$extra)")
-                } else if (consecutiveErrors < 3) {
-                    consecutiveErrors++
-                    advanceNativeQueue(+1)
-                }
+                handlePlayerError(gen, what, extra)
                 true
             }
             try {
@@ -949,7 +1105,18 @@ class AudioPlaybackService : Service() {
         if (coverUrl.isEmpty()) return
         ioExecutor.execute {
             val bmp = try {
-                URL(coverUrl).openStream().use { BitmapFactory.decodeStream(it) }
+                val bytes = URL(coverUrl).openStream().use { it.readBytes() }
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                var sample = 1
+                while (bounds.outWidth / sample > 256 && bounds.outHeight / sample > 256) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             } catch (_: Exception) {
                 null
             }
@@ -1036,9 +1203,11 @@ class AudioPlaybackService : Service() {
     fun stopPlaybackAndNotification() {
         pausedByTransientFocus = false
         setSleepTimerMinutes(0)
-        pause()
-        stopProgressTicker()
-        releaseNextPlayer()
+        isPrepared = false
+        isBuffering = false
+        releasePlayer()
+        currentArt = null
+        focusRequest?.let { try { audioManager.abandonAudioFocusRequest(it) } catch (_: Exception) {} }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -1082,40 +1251,78 @@ class AudioPlaybackService : Service() {
         }
     }
 
+    private fun hasActiveEq(): Boolean = eqEnabled && pendingEqBands.any { it != 0 }
+
     fun setEqualizerBands(bandsDb: IntArray) {
         pendingEqBands = bandsDb
-        applyEqualizerBands()
+        val mp = mediaPlayer
+        if (isPrepared && mp != null) {
+            if (hasActiveEq()) {
+                if (equalizer == null) attachAudioEffects(mp.audioSessionId)
+                else applyEqualizerBands()
+            } else {
+                try { equalizer?.release() } catch (_: Exception) {}
+                equalizer = null
+            }
+        }
     }
 
     fun setEqualizerEnabled(enabled: Boolean) {
         eqEnabled = enabled
-        try { equalizer?.enabled = enabled } catch (_: Exception) {}
+        val mp = mediaPlayer
+        if (isPrepared && mp != null) {
+            if (hasActiveEq()) {
+                if (equalizer == null) attachAudioEffects(mp.audioSessionId)
+                else applyEqualizerBands()
+            } else {
+                try { equalizer?.release() } catch (_: Exception) {}
+                equalizer = null
+            }
+        }
     }
 
     fun setLoudnessNorm(enabled: Boolean) {
         loudnessNormEnabled = enabled
-        try {
-            loudnessEnhancer?.apply {
-                setTargetGain(if (enabled) 350 else 0)
-                this.enabled = enabled
+        val mp = mediaPlayer
+        if (isPrepared && mp != null) {
+            if (enabled) {
+                if (loudnessEnhancer == null) attachAudioEffects(mp.audioSessionId)
+                else try {
+                    loudnessEnhancer?.apply {
+                        setTargetGain(260)
+                        this.enabled = true
+                    }
+                } catch (_: Exception) {}
+            } else {
+                try { loudnessEnhancer?.release() } catch (_: Exception) {}
+                loudnessEnhancer = null
             }
-        } catch (_: Exception) {}
+        }
     }
 
+    /**
+     * Bit-perfect bypass: ONLY instantiate AudioEffects when actually enabled & non-flat!
+     */
     private fun attachAudioEffects(sessionId: Int) {
         try {
             equalizer?.release()
-            equalizer = Equalizer(0, sessionId).apply { enabled = eqEnabled }
-            applyEqualizerBands()
+            equalizer = null
+            if (hasActiveEq()) {
+                equalizer = Equalizer(0, sessionId).apply { enabled = true }
+                applyEqualizerBands()
+            }
         } catch (_: Exception) {
             equalizer = null
         }
 
         try {
             loudnessEnhancer?.release()
-            loudnessEnhancer = LoudnessEnhancer(sessionId).apply {
-                setTargetGain(if (loudnessNormEnabled) 350 else 0)
-                enabled = loudnessNormEnabled
+            loudnessEnhancer = null
+            if (loudnessNormEnabled) {
+                loudnessEnhancer = LoudnessEnhancer(sessionId).apply {
+                    setTargetGain(260)
+                    enabled = true
+                }
             }
         } catch (_: Exception) {
             loudnessEnhancer = null
@@ -1125,13 +1332,18 @@ class AudioPlaybackService : Service() {
     private fun applyEqualizerBands() {
         val eq = equalizer ?: return
         try {
-            eq.enabled = eqEnabled
+            eq.enabled = hasActiveEq()
             val count = eq.numberOfBands.toInt()
             val range = eq.bandLevelRange
             val minMb = range[0].toInt()
             val maxMb = range[1].toInt()
+            // Gentle headroom attenuation prevents cheap phone DAC clipping when boosting multiple bands
+            val maxPos = pendingEqBands.maxOrNull()?.coerceAtLeast(0) ?: 0
+            val posSum = pendingEqBands.filter { it > 0 }.sum()
+            val headroomDb = if (posSum > 14 && maxPos > 5) ((posSum - 14) / 4).coerceAtMost(4) else 0
             for (i in 0 until minOf(count, pendingEqBands.size)) {
-                val mb = (pendingEqBands[i] * 100).coerceIn(minMb, maxMb).toShort()
+                val adjDb = pendingEqBands[i] - headroomDb
+                val mb = (adjDb * 100).coerceIn(minMb, maxMb).toShort()
                 eq.setBandLevel(i.toShort(), mb)
             }
         } catch (_: Exception) {
@@ -1310,8 +1522,13 @@ class AudioPlaybackService : Service() {
     }
 
     private fun releaseNextPlayer() {
+        pendingGaplessRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingGaplessRunnable = null
+        try { preparingNextPlayer?.release() } catch (_: Exception) {}
+        preparingNextPlayer = null
         try { nextMediaPlayer?.release() } catch (_: Exception) {}
         nextMediaPlayer = null
+        nextIsPrepared = false
         nextPreparedTrackId = ""
         nextPreparedIndex = -1
         nextPreparedGen = -1L
@@ -1333,12 +1550,17 @@ class AudioPlaybackService : Service() {
 
     override fun onDestroy() {
         dlMonitorRunning = false
-        mainHandler.removeCallbacks(dlMonitorRunnable)
-        mainHandler.removeCallbacks(sleepCheckRunnable)
+        mainHandler.removeCallbacksAndMessages(null)
         stopProgressTicker()
         try { unregisterReceiver(noisyReceiver) } catch (_: Exception) {}
-        focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        focusRequest?.let { try { audioManager.abandonAudioFocusRequest(it) } catch (_: Exception) {} }
         releasePlayer()
+        currentArt = null
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(NOTIF_ID)
+            nm.cancel(DL_NOTIF_ID)
+        } catch (_: Exception) {}
         mediaSession.release()
         ioExecutor.shutdownNow()
         super.onDestroy()

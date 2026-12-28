@@ -8,4 +8,5 @@ object RustBridge {
     external fun nativeStartEngine(dataDir: String, musicDir: String): Int
     external fun nativeSetOAuthToken(token: String): Boolean
     external fun nativeGetPort(): Int
+    external fun nativeTrimMemory()
 }

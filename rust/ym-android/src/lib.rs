@@ -41,7 +41,10 @@ pub extern "system" fn Java_ru_olegu621_yandexmusic_RustBridge_nativeStartEngine
     };
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .thread_stack_size(512 * 1024)
+        .thread_name("ym-rust")
         .enable_all()
         .build()
     {
@@ -106,4 +109,17 @@ pub extern "system" fn Java_ru_olegu621_yandexmusic_RustBridge_nativeGetPort(
     _class: JClass,
 ) -> jint {
     ENGINE.get().map(|e| e.port as jint).unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_olegu621_yandexmusic_RustBridge_nativeTrimMemory(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    if let Some(engine) = ENGINE.get() {
+        let state = engine.state.clone();
+        engine.runtime.spawn(async move {
+            state.trim_ram_caches().await;
+        });
+    }
 }

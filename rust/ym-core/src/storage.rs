@@ -1,4 +1,7 @@
-use crate::models::{AccountInfo, AppSettings, CacheStats, LyricsResponse, OfflineTrack, PlaybackSnapshot, Track};
+use crate::models::{
+    AccountInfo, AppSettings, CacheStats, CollectionData, LyricsResponse, OfflineTrack,
+    PlaybackSnapshot, Track,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -145,12 +148,21 @@ impl AppStorage {
         serde_json::from_str(&text).ok()
     }
 
-    fn write_json<T: Serialize>(path: &Path, val: &T) {
-        if let Ok(json) = serde_json::to_string_pretty(val) {
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(tmp, path);
+    async fn write_json_async<T: Serialize>(path: PathBuf, val: &T, private_mode: bool) {
+        let Ok(json) = serde_json::to_string_pretty(val) else {
+            return;
+        };
+        let tmp = path.with_extension("tmp");
+        if tokio::fs::write(&tmp, json).await.is_ok() {
+            #[cfg(unix)]
+            if private_mode {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                    .await;
             }
+            #[cfg(not(unix))]
+            let _ = private_mode;
+            let _ = tokio::fs::rename(&tmp, &path).await;
         }
     }
 
@@ -180,17 +192,15 @@ impl AppStorage {
         };
         *self.token.write().await = cleaned.clone();
         *self.cached_account.write().await = stored_account.clone();
-        Self::write_json(
-            &self.data_dir.join("auth.json"),
-            &AuthStore {
-                oauth_token: cleaned,
-                account: if stored_account.authenticated {
-                    Some(stored_account)
-                } else {
-                    None
-                },
+        let store = AuthStore {
+            oauth_token: cleaned,
+            account: if stored_account.authenticated {
+                Some(stored_account)
+            } else {
+                None
             },
-        );
+        };
+        Self::write_json_async(self.data_dir.join("auth.json"), &store, true).await;
     }
 
     pub async fn set_token(&self, token: Option<String>) {
@@ -208,7 +218,7 @@ impl AppStorage {
 
     pub async fn save_settings(&self, new_settings: AppSettings) {
         *self.settings.write().await = new_settings.clone();
-        Self::write_json(&self.data_dir.join("settings.json"), &new_settings);
+        Self::write_json_async(self.data_dir.join("settings.json"), &new_settings, false).await;
     }
 
     pub async fn get_offline_tracks(&self) -> Vec<OfflineTrack> {
@@ -216,27 +226,43 @@ impl AppStorage {
     }
 
     pub async fn find_offline_track(&self, track_id: &str) -> Option<OfflineTrack> {
-        self.offline_tracks
+        let found = self
+            .offline_tracks
             .read()
             .await
             .iter()
-            .find(|t| t.track.id == track_id && Path::new(&t.file_path).exists())
-            .cloned()
+            .find(|t| t.track.id == track_id)
+            .cloned()?;
+        if tokio::fs::try_exists(&found.file_path).await.unwrap_or(false) {
+            Some(found)
+        } else {
+            None
+        }
     }
 
     pub async fn upsert_offline_track(&self, item: OfflineTrack) {
-        let mut list = self.offline_tracks.write().await;
-        list.retain(|x| x.track.id != item.track.id);
-        list.insert(0, item);
-        Self::write_json(&self.data_dir.join("offline_tracks.json"), &*list);
+        let snapshot = {
+            let mut list = self.offline_tracks.write().await;
+            list.retain(|x| x.track.id != item.track.id);
+            list.insert(0, item);
+            list.clone()
+        };
+        Self::write_json_async(self.data_dir.join("offline_tracks.json"), &snapshot, false).await;
     }
 
     pub async fn delete_offline_track(&self, track_id: &str) -> bool {
-        let mut list = self.offline_tracks.write().await;
-        if let Some(pos) = list.iter().position(|x| x.track.id == track_id) {
-            let removed = list.remove(pos);
-            let _ = std::fs::remove_file(&removed.file_path);
-            Self::write_json(&self.data_dir.join("offline_tracks.json"), &*list);
+        let removed_and_snap = {
+            let mut list = self.offline_tracks.write().await;
+            if let Some(pos) = list.iter().position(|x| x.track.id == track_id) {
+                let removed = list.remove(pos);
+                Some((removed.file_path, list.clone()))
+            } else {
+                None
+            }
+        };
+        if let Some((path, snap)) = removed_and_snap {
+            let _ = tokio::fs::remove_file(&path).await;
+            Self::write_json_async(self.data_dir.join("offline_tracks.json"), &snap, false).await;
             true
         } else {
             false
@@ -244,12 +270,17 @@ impl AppStorage {
     }
 
     pub async fn delete_all_offline_tracks(&self) -> usize {
-        let mut list = self.offline_tracks.write().await;
-        let count = list.len();
-        for item in list.drain(..) {
-            let _ = std::fs::remove_file(&item.file_path);
+        let (paths, count) = {
+            let mut list = self.offline_tracks.write().await;
+            let count = list.len();
+            let paths: Vec<String> = list.drain(..).map(|x| x.file_path).collect();
+            (paths, count)
+        };
+        for p in paths {
+            let _ = tokio::fs::remove_file(&p).await;
         }
-        Self::write_json(&self.data_dir.join("offline_tracks.json"), &*list);
+        let empty: Vec<OfflineTrack> = Vec::new();
+        Self::write_json_async(self.data_dir.join("offline_tracks.json"), &empty, false).await;
         count
     }
 
@@ -262,24 +293,30 @@ impl AppStorage {
         if q.len() < 2 {
             return;
         }
-        let mut hist = self.search_history.write().await;
-        hist.retain(|x| !x.eq_ignore_ascii_case(q));
-        hist.insert(0, q.to_string());
-        hist.truncate(16);
-        Self::write_json(&self.data_dir.join("search_history.json"), &*hist);
+        let snap = {
+            let mut hist = self.search_history.write().await;
+            hist.retain(|x| !x.eq_ignore_ascii_case(q));
+            hist.insert(0, q.to_string());
+            hist.truncate(16);
+            hist.clone()
+        };
+        Self::write_json_async(self.data_dir.join("search_history.json"), &snap, false).await;
     }
 
     pub async fn remove_search_history_item(&self, query: &str) {
         let q = query.trim();
-        let mut hist = self.search_history.write().await;
-        hist.retain(|x| !x.eq_ignore_ascii_case(q));
-        Self::write_json(&self.data_dir.join("search_history.json"), &*hist);
+        let snap = {
+            let mut hist = self.search_history.write().await;
+            hist.retain(|x| !x.eq_ignore_ascii_case(q));
+            hist.clone()
+        };
+        Self::write_json_async(self.data_dir.join("search_history.json"), &snap, false).await;
     }
 
     pub async fn clear_search_history(&self) {
-        let mut hist = self.search_history.write().await;
-        hist.clear();
-        Self::write_json(&self.data_dir.join("search_history.json"), &*hist);
+        self.search_history.write().await.clear();
+        let empty: Vec<String> = Vec::new();
+        Self::write_json_async(self.data_dir.join("search_history.json"), &empty, false).await;
     }
 
     pub async fn get_history(&self) -> Vec<Track> {
@@ -290,17 +327,20 @@ impl AppStorage {
         if track.id.is_empty() {
             return;
         }
-        let mut hist = self.listening_history.write().await;
-        hist.retain(|x| x.id != track.id);
-        hist.insert(0, track);
-        hist.truncate(100);
-        Self::write_json(&self.data_dir.join("history.json"), &*hist);
+        let snap = {
+            let mut hist = self.listening_history.write().await;
+            hist.retain(|x| x.id != track.id);
+            hist.insert(0, track);
+            hist.truncate(100);
+            hist.clone()
+        };
+        Self::write_json_async(self.data_dir.join("history.json"), &snap, false).await;
     }
 
     pub async fn clear_history(&self) {
-        let mut hist = self.listening_history.write().await;
-        hist.clear();
-        Self::write_json(&self.data_dir.join("history.json"), &*hist);
+        self.listening_history.write().await.clear();
+        let empty: Vec<Track> = Vec::new();
+        Self::write_json_async(self.data_dir.join("history.json"), &empty, false).await;
     }
 
     pub async fn get_playback_state(&self) -> Option<PlaybackSnapshot> {
@@ -315,39 +355,59 @@ impl AppStorage {
             snap.queue = snap.queue[start..end].to_vec();
             snap.queue_index = (idx.saturating_sub(start)) as i32;
         }
+        // Skip redundant eMMC flash writes when playback state hasn't meaningfully changed
+        {
+            let cur = self.playback_state.read().await;
+            if let Some(prev) = cur.as_ref() {
+                let same_track = prev.queue.get(prev.queue_index.max(0) as usize).map(|t| &t.id)
+                    == snap.queue.get(snap.queue_index.max(0) as usize).map(|t| &t.id);
+                if same_track
+                    && prev.queue_index == snap.queue_index
+                    && prev.queue.len() == snap.queue.len()
+                    && prev.repeat == snap.repeat
+                    && prev.shuffle == snap.shuffle
+                    && prev.speed_idx == snap.speed_idx
+                    && (prev.position_ms / 2000) == (snap.position_ms / 2000)
+                {
+                    return;
+                }
+            }
+        }
         *self.playback_state.write().await = Some(snap.clone());
-        Self::write_json(&self.data_dir.join("playback_state.json"), &snap);
+        Self::write_json_async(self.data_dir.join("playback_state.json"), &snap, false).await;
+    }
+
+    pub async fn get_cached_collection(&self) -> Option<CollectionData> {
+        let path = self.data_dir.join("collection_cache.json");
+        let text = tokio::fs::read_to_string(path).await.ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub async fn save_cached_collection(&self, col: &CollectionData) {
+        Self::write_json_async(self.data_dir.join("collection_cache.json"), col, false).await;
     }
 
     pub async fn clear_stream_cache(&self) -> u64 {
-        let mut freed = 0u64;
-        if let Ok(entries) = std::fs::read_dir(&self.stream_cache_dir) {
-            for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    freed += meta.len();
-                }
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-        freed
+        let dir = self.stream_cache_dir.clone();
+        tokio::task::spawn_blocking(move || clear_dir_files(&dir))
+            .await
+            .unwrap_or(0)
     }
 
     pub async fn clear_cover_cache(&self) -> u64 {
-        let mut freed = 0u64;
-        if let Ok(entries) = std::fs::read_dir(&self.cover_cache_dir) {
-            for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    freed += meta.len();
-                }
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-        freed
+        let dir = self.cover_cache_dir.clone();
+        tokio::task::spawn_blocking(move || clear_dir_files(&dir))
+            .await
+            .unwrap_or(0)
     }
 
     pub async fn cache_stats(&self) -> CacheStats {
-        let (stream_bytes, stream_count) = dir_size_count(&self.stream_cache_dir);
-        let (cover_bytes, cover_count) = dir_size_count(&self.cover_cache_dir);
+        let s_dir = self.stream_cache_dir.clone();
+        let c_dir = self.cover_cache_dir.clone();
+        let ((stream_bytes, stream_count), (cover_bytes, cover_count)) =
+            tokio::task::spawn_blocking(move || (dir_size_count(&s_dir), dir_size_count(&c_dir)))
+                .await
+                .unwrap_or(((0, 0), (0, 0)));
         let offline = self.offline_tracks.read().await;
         let offline_bytes: u64 = offline.iter().map(|t| t.size_bytes).sum();
         let offline_count = offline.len();
@@ -451,6 +511,19 @@ fn cleanup_temp_files(dir: &Path) {
             }
         }
     }
+}
+
+fn clear_dir_files(dir: &Path) -> u64 {
+    let mut freed = 0u64;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                freed += meta.len();
+            }
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    freed
 }
 
 fn dir_size_count(dir: &Path) -> (u64, usize) {

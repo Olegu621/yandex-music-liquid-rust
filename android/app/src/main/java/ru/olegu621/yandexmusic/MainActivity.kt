@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -22,6 +23,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.Process
 import android.os.StatFs
 import android.provider.Settings
 import android.view.Gravity
@@ -68,7 +70,12 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
     private var hapticsEnabled = true
     @Volatile
     private var isForeground = true
-    private val bootExecutor = Executors.newSingleThreadExecutor()
+    private val bootExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            r.run()
+        }, "ym-boot")
+    }
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -120,7 +127,7 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
             setBackgroundColor(Color.parseColor("#06070A"))
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            // Activity already sets FLAG_HARDWARE_ACCELERATED; avoid redundant LAYER_TYPE_HARDWARE FBO on PowerVR/Mali GPUs
             setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
             overScrollMode = View.OVER_SCROLL_NEVER
             isVerticalScrollBarEnabled = false
@@ -131,8 +138,8 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
                 domStorageEnabled = true
                 databaseEnabled = true
                 mediaPlaybackRequiresUserGesture = false
-                allowFileAccess = true
-                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                allowFileAccess = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 cacheMode = WebSettings.LOAD_DEFAULT
             }
 
@@ -384,6 +391,27 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
         }
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            bootExecutor.execute {
+                try {
+                    RustBridge.nativeTrimMemory()
+                } catch (_: Throwable) {
+                }
+            }
+            if (::webView.isInitialized) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL || level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
+                    try { webView.clearCache(false) } catch (_: Throwable) {}
+                }
+                webView.evaluateJavascript(
+                    "window.__onLowMemory && window.__onLowMemory($level);",
+                    null
+                )
+            }
+        }
+    }
+
     override fun onStateChanged(
         playing: Boolean,
         buffering: Boolean,
@@ -393,7 +421,7 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
     ) {
         if (!isForeground) return
         runOnUiThread {
-            if (!isForeground) return@runOnUiThread
+            if (!isForeground || !::webView.isInitialized) return@runOnUiThread
             webView.evaluateJavascript(
                 "window.__onNativeAudioState && window.__onNativeAudioState($playing, $positionMs, $durationMs, $speed, $buffering);",
                 null
@@ -403,8 +431,10 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
 
     override fun onTransportAction(action: String) {
         runOnUiThread {
+            if (!::webView.isInitialized) return@runOnUiThread
+            val safe = JSONObject.quote(action)
             webView.evaluateJavascript(
-                "window.__onNativeAction && window.__onNativeAction('$action');",
+                "window.__onNativeAction && window.__onNativeAction($safe);",
                 null
             )
         }
@@ -412,9 +442,21 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
 
     override fun onNativeTrackSwitch(trackId: String, queueIndex: Int, liked: Boolean) {
         runOnUiThread {
-            val safeId = trackId.replace("'", "\\'")
+            if (!::webView.isInitialized) return@runOnUiThread
+            val safeId = JSONObject.quote(trackId)
             webView.evaluateJavascript(
-                "window.__onNativeTrackSync && window.__onNativeTrackSync('$safeId', $queueIndex, $liked);",
+                "window.__onNativeTrackSync && window.__onNativeTrackSync($safeId, $queueIndex, $liked);",
+                null
+            )
+        }
+    }
+
+    override fun onNativeQueueSynced(queueJson: String, queueIndex: Int) {
+        runOnUiThread {
+            if (!::webView.isInitialized) return@runOnUiThread
+            val safeJson = JSONObject.quote(queueJson)
+            webView.evaluateJavascript(
+                "window.__onNativeQueueSynced && window.__onNativeQueueSynced($safeJson, $queueIndex);",
                 null
             )
         }
@@ -422,9 +464,10 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
 
     override fun onNativeLikeChanged(trackId: String, liked: Boolean) {
         runOnUiThread {
-            val safeId = trackId.replace("'", "\\'")
+            if (!::webView.isInitialized) return@runOnUiThread
+            val safeId = JSONObject.quote(trackId)
             webView.evaluateJavascript(
-                "window.__onNativeLikeSync && window.__onNativeLikeSync('$safeId', $liked);",
+                "window.__onNativeLikeSync && window.__onNativeLikeSync($safeId, $liked);",
                 null
             )
         }
@@ -432,9 +475,10 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
 
     override fun onPlaybackError(message: String) {
         runOnUiThread {
-            val safe = message.replace("\\", "\\\\").replace("'", "\\'")
+            if (!::webView.isInitialized) return@runOnUiThread
+            val safe = JSONObject.quote(message)
             webView.evaluateJavascript(
-                "window.__onNativePlaybackError && window.__onNativePlaybackError('$safe');",
+                "window.__onNativePlaybackError && window.__onNativePlaybackError($safe);",
                 null
             )
         }
@@ -443,6 +487,7 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
     override fun onSleepTimerUpdate(remainingSec: Int) {
         if (!isForeground) return
         runOnUiThread {
+            if (!::webView.isInitialized) return@runOnUiThread
             webView.evaluateJavascript(
                 "window.__onNativeSleepUpdate && window.__onNativeSleepUpdate($remainingSec);",
                 null
@@ -691,11 +736,13 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
                 OAuthLoginDialog(
                     context = this@MainActivity,
                     onTokenCaptured = { token ->
-                        val safeTok = token.replace("\\", "\\\\").replace("'", "\\'")
-                        webView.evaluateJavascript(
-                            "window.__onOAuthComplete && window.__onOAuthComplete('$safeTok');",
-                            null
-                        )
+                        if (::webView.isInitialized) {
+                            val safeTok = JSONObject.quote(token)
+                            webView.evaluateJavascript(
+                                "window.__onOAuthComplete && window.__onOAuthComplete($safeTok);",
+                                null
+                            )
+                        }
                     },
                     onSwitchToDeviceCode = {
                         webView.evaluateJavascript(
@@ -745,10 +792,11 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
 
         @JavascriptInterface
         fun openExternalUrl(url: String) {
-            if (url.startsWith("https://")) {
+            val uri = try { Uri.parse(url) } catch (_: Exception) { null } ?: return
+            if (uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()) {
                 runOnUiThread {
                     try {
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        startActivity(Intent(Intent.ACTION_VIEW, uri))
                     } catch (_: Exception) {
                     }
                 }

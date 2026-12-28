@@ -286,6 +286,10 @@ pub struct AppSettings {
     pub wifi_only_download: bool,
     #[serde(default)]
     pub eco_mode: bool,
+    #[serde(default = "default_auto")]
+    pub graphics_mode: String,
+    #[serde(default)]
+    pub lyrics_offset_ms: i32,
     #[serde(default = "default_true")]
     pub haptics_enabled: bool,
     #[serde(default = "default_true")]
@@ -347,6 +351,9 @@ fn default_mobile_quality() -> AudioQuality {
 fn default_all() -> String {
     "all".to_string()
 }
+fn default_auto() -> String {
+    "auto".to_string()
+}
 fn default_accent() -> String {
     "#48A9FF".to_string()
 }
@@ -377,6 +384,8 @@ impl Default for AppSettings {
             mobile_quality: AudioQuality::Nq,
             wifi_only_download: false,
             eco_mode: false,
+            graphics_mode: default_auto(),
+            lyrics_offset_ms: 0,
             haptics_enabled: true,
             eq_enabled: true,
             loudness_norm: false,

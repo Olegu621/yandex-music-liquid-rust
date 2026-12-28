@@ -57,6 +57,25 @@ pub async fn download_track_offline(
         return Err("Cancelled".to_string());
     }
 
+    // Atomic per-track deduplication: prevent concurrent downloads from racing on the same `.part` file!
+    {
+        let mut map = active_downloads.write().await;
+        if map.contains_key(&tid) {
+            return Err("Already downloading".to_string());
+        }
+        map.insert(
+            tid.clone(),
+            DownloadEvent {
+                track_id: tid.clone(),
+                title: title.clone(),
+                status: "queued".to_string(),
+                progress: 0.02,
+                codec: None,
+                error: None,
+            },
+        );
+    }
+
     emit("queued", 0.02, None, None);
 
     let token = storage.get_token().await;
@@ -86,8 +105,9 @@ pub async fn download_track_offline(
 
     emit("downloading", 0.06, Some(resolved.codec.clone()), None);
 
+    // Use `stream_http()` (no total timeout, only connect+read timeouts) so 50 MB FLAC downloads survive 3G/4G!
     let resp = api
-        .http()
+        .stream_http()
         .get(&resolved.url)
         .send()
         .await
@@ -247,7 +267,8 @@ pub async fn download_track_offline(
         .await;
     }
 
-    let size_bytes = std::fs::metadata(&out_path)
+    let size_bytes = tokio::fs::metadata(&out_path)
+        .await
         .map(|m| m.len())
         .unwrap_or(written);
 
