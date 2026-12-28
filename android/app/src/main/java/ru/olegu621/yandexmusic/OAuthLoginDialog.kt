@@ -5,16 +5,20 @@ import android.app.Dialog
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import java.util.Locale
 
@@ -73,9 +77,33 @@ class OAuthLoginDialog(
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val d = context.resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * d).toInt()
+
+        fun makePillButton(label: String, textColor: Int, bgColor: Int, onClick: () -> Unit): TextView {
+            return TextView(context).apply {
+                text = label
+                setTextColor(textColor)
+                textSize = 13f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(99).toFloat()
+                    setColor(bgColor)
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    marginStart = dp(8)
+                }
+                setOnClickListener { onClick() }
+            }
+        }
+
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#08090C"))
+            setBackgroundColor(Color.parseColor("#06070A"))
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -84,41 +112,57 @@ class OAuthLoginDialog(
 
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(32, 48, 20, 20)
-            setBackgroundColor(Color.parseColor("#11131A"))
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(36), dp(14), dp(12))
+            setBackgroundColor(Color.parseColor("#0E1118"))
         }
 
         val title = TextView(context).apply {
-            text = "Вход через Яндекс ID"
+            text = "Яндекс ID"
             setTextColor(Color.WHITE)
             textSize = 17f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-
         header.addView(title)
 
         if (onSwitchToDeviceCode != null) {
-            val codeBtn = Button(context).apply {
-                text = "Код"
-                setTextColor(Color.parseColor("#FED42B"))
-                setBackgroundColor(Color.TRANSPARENT)
-                setOnClickListener {
+            header.addView(
+                makePillButton(
+                    "В браузере / Код",
+                    Color.parseColor("#111111"),
+                    Color.parseColor("#FED42B")
+                ) {
                     dismiss()
                     onSwitchToDeviceCode.invoke()
                 }
-            }
-            header.addView(codeBtn)
+            )
         }
 
-        val closeBtn = Button(context).apply {
-            text = "Закрыть"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.TRANSPARENT)
-            setOnClickListener { dismiss() }
-        }
+        header.addView(
+            makePillButton(
+                "✕",
+                Color.WHITE,
+                Color.argb(38, 255, 255, 255)
+            ) { dismiss() }
+        )
 
-        header.addView(closeBtn)
         root.addView(header)
+
+        // Smooth live horizontal progress bar while Yandex Passport loads
+        val progressBar = ProgressBar(
+            context,
+            null,
+            android.R.attr.progressBarStyleHorizontal
+        ).apply {
+            max = 100
+            progress = 15
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(3)
+            )
+        }
+        root.addView(progressBar)
 
         val wv = WebView(context).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -126,6 +170,7 @@ class OAuthLoginDialog(
                 0,
                 1f
             )
+            setBackgroundColor(Color.parseColor("#06070A"))
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -138,7 +183,12 @@ class OAuthLoginDialog(
             cm.setAcceptCookie(true)
             cm.setAcceptThirdPartyCookies(this, true)
 
-            webChromeClient = WebChromeClient()
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    progressBar.progress = newProgress
+                    progressBar.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
+                }
+            }
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
@@ -157,11 +207,13 @@ class OAuthLoginDialog(
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
+                    progressBar.visibility = View.VISIBLE
                     url?.let { checkForToken(it) }
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    progressBar.visibility = View.GONE
                     url?.let { checkForToken(it) }
                 }
 

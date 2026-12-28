@@ -492,14 +492,18 @@ impl YandexMusicClient {
         Ok((title, tracks))
     }
 
-    pub async fn get_new_releases(&self, token: Option<&str>) -> Result<Vec<Album>, ApiError> {
+    pub async fn get_new_releases(
+        &self,
+        token: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Album>, ApiError> {
         let val = self.get_json("/landing3/new-releases", token).await?;
         let ids: Vec<String> = val
             .get("newReleases")
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
-                    .take(18)
+                    .take(limit.clamp(1, 50))
                     .filter_map(|v| value_as_id(v))
                     .collect()
             })
@@ -560,11 +564,19 @@ impl YandexMusicClient {
         mood: &str,
         energy: &str,
         diversity: &str,
+        language: &str,
+        activity: &str,
+        seed_override: Option<&str>,
         session_id: Option<&str>,
         queue_last_id: Option<&str>,
         liked_ids: &HashSet<String>,
         offline_ids: &HashSet<String>,
     ) -> Result<VibeBatch, ApiError> {
+        let primary_seed = seed_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("user:onyourwave");
+
         if let Some(tok) = token.filter(|t| !t.is_empty()) {
             let queue_vec: Vec<String> = queue_last_id
                 .filter(|q| !q.trim().is_empty())
@@ -595,14 +607,22 @@ impl YandexMusicClient {
             }
 
             // 2) Start a fresh Rotor Session v2 (`POST /rotor/session/new`) — OpenStation & XLam protocol
-            let mut seeds: Vec<String> = vec!["user:onyourwave".to_string()];
-            if mood != "all" && !mood.is_empty() {
-                seeds.push(format!("moodEnergy:{}", mood));
-            } else if energy != "all" && !energy.is_empty() {
-                seeds.push(format!("moodEnergy:{}", energy));
-            }
-            if diversity != "default" && !diversity.is_empty() {
-                seeds.push(format!("diversity:{}", diversity));
+            let mut seeds: Vec<String> = vec![primary_seed.to_string()];
+            if primary_seed == "user:onyourwave" {
+                if mood != "all" && !mood.is_empty() {
+                    seeds.push(format!("moodEnergy:{}", mood));
+                } else if energy != "all" && !energy.is_empty() {
+                    seeds.push(format!("moodEnergy:{}", energy));
+                }
+                if diversity != "default" && !diversity.is_empty() {
+                    seeds.push(format!("diversity:{}", diversity));
+                }
+                if language != "all" && !language.is_empty() {
+                    seeds.push(format!("language:{}", language));
+                }
+                if activity != "all" && !activity.is_empty() {
+                    seeds.push(format!("activity:{}", activity));
+                }
             }
 
             let new_body = serde_json::json!({
@@ -647,7 +667,10 @@ impl YandexMusicClient {
             }
 
             // 3) Legacy Rotor station fallback
-            if mood != "all" || energy != "all" || diversity != "default" {
+            let station_enc = urlencoding::encode(primary_seed);
+            if primary_seed == "user:onyourwave"
+                && (mood != "all" || energy != "all" || diversity != "default" || language != "all")
+            {
                 let mut body = serde_json::Map::new();
                 if mood != "all" && !mood.is_empty() {
                     body.insert("moodEnergy".to_string(), Value::String(mood.to_string()));
@@ -659,6 +682,9 @@ impl YandexMusicClient {
                         "diversity".to_string(),
                         Value::String(diversity.to_string()),
                     );
+                }
+                if language != "all" && !language.is_empty() {
+                    body.insert("language".to_string(), Value::String(language.to_string()));
                 }
                 if !body.is_empty() {
                     let _ = self
@@ -673,10 +699,11 @@ impl YandexMusicClient {
 
             let path = match queue_last_id.filter(|q| !q.is_empty()) {
                 Some(q) => format!(
-                    "/rotor/station/user:onyourwave/tracks?settings2=true&queue={}",
+                    "/rotor/station/{}/tracks?settings2=true&queue={}",
+                    station_enc,
                     urlencoding::encode(q)
                 ),
-                None => "/rotor/station/user:onyourwave/tracks?settings2=true".to_string(),
+                None => format!("/rotor/station/{}/tracks?settings2=true", station_enc),
             };
             if let Ok(val) = self.get_json(&path, Some(tok)).await {
                 let (batch_id, tracks, promo_ban) =
@@ -703,6 +730,91 @@ impl YandexMusicClient {
             tracks: chart_tracks,
             promo_ban: false,
         })
+    }
+
+    pub async fn get_genre_tracks(
+        &self,
+        token: Option<&str>,
+        genre_tag: &str,
+        fallback_query: &str,
+        liked_ids: &HashSet<String>,
+        offline_ids: &HashSet<String>,
+    ) -> Result<Vec<Track>, ApiError> {
+        let seed = format!("genre:{}", genre_tag.trim());
+        // 1) Try Rotor genre station directly (works authenticated and often works publicly too)
+        if let Ok(batch) = self
+            .get_my_vibe(
+                token,
+                "all",
+                "all",
+                "default",
+                "all",
+                "all",
+                Some(&seed),
+                None,
+                None,
+                liked_ids,
+                offline_ids,
+            )
+            .await
+        {
+            if !batch.tracks.is_empty() && token.is_some() && !batch.promo_ban {
+                return Ok(batch.tracks);
+            }
+        }
+        // 2) Try public Rotor genre tracks endpoint
+        let rotor_path = format!(
+            "/rotor/station/{}/tracks?settings2=true",
+            urlencoding::encode(&seed)
+        );
+        if let Ok(val) = self.get_json(&rotor_path, token).await {
+            let (_, tracks, promo_ban) = parse_rotor_sequence(&val, liked_ids, offline_ids);
+            if !promo_ban && !tracks.is_empty() {
+                return Ok(tracks);
+            }
+        }
+        // 3) Fallback to genre playlist search (find a real playlist for the genre, then load its tracks!)
+        let sr = self
+            .search(token, fallback_query, 0, liked_ids, offline_ids)
+            .await?;
+        if let Some(pl) = sr.playlists.first() {
+            if !pl.uid.is_empty() && !pl.kind.is_empty() {
+                if let Ok(full) = self
+                    .get_playlist(token, &pl.uid, &pl.kind, liked_ids, offline_ids)
+                    .await
+                {
+                    if !full.tracks.is_empty() {
+                        return Ok(full.tracks);
+                    }
+                }
+            }
+        }
+        Ok(sr.tracks)
+    }
+
+    pub async fn search_suggest(
+        &self,
+        token: Option<&str>,
+        part: &str,
+    ) -> Result<Vec<String>, ApiError> {
+        let q = part.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let path = format!("/search/suggest?part={}", urlencoding::encode(q));
+        let val = self.get_json(&path, token).await?;
+        let mut out = Vec::new();
+        if let Some(arr) = val.get("suggestions").and_then(|v| v.as_array()) {
+            for item in arr.iter().take(8) {
+                if let Some(s) = item.as_str() {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        out.push(s.to_string());
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub async fn send_vibe_feedback(
@@ -832,8 +944,24 @@ impl YandexMusicClient {
             }
         }
 
+        let total_tracks = val
+            .pointer("/tracks/total")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let per_page = val
+            .pointer("/tracks/perPage")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(20)
+            .max(1);
+        let has_more = ((page as u64 + 1) * per_page) < total_tracks
+            || tracks.len() >= 15
+            || albums.len() >= 10
+            || playlists.len() >= 10;
+
         Ok(SearchResults {
             query: query.to_string(),
+            page,
+            has_more,
             tracks,
             albums,
             artists,
@@ -1109,6 +1237,286 @@ impl YandexMusicClient {
             .post_form(&path, &[("track-ids", clean)], Some(token))
             .await?;
         Ok(())
+    }
+
+    pub async fn dislike_track(
+        &self,
+        token: &str,
+        uid: u64,
+        track_id: &str,
+    ) -> Result<(), ApiError> {
+        let clean = clean_track_id(track_id);
+        let query_path = format!(
+            "/users/{}/dislikes/tracks/add?track-id={}",
+            uid,
+            urlencoding::encode(clean)
+        );
+        if self
+            .post_json(&query_path, &serde_json::json!({}), Some(token))
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        let path = format!("/users/{}/dislikes/tracks/add-multiple", uid);
+        let _ = self
+            .post_form(&path, &[("track-ids", clean)], Some(token))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_user_liked_albums(
+        &self,
+        token: &str,
+        uid: u64,
+    ) -> Result<Vec<Album>, ApiError> {
+        let path = format!("/users/{}/likes/albums?rich=true", uid);
+        let val = self.get_json(&path, Some(token)).await?;
+        let mut out = Vec::new();
+        let mut missing_ids = Vec::new();
+        if let Some(arr) = val.as_array() {
+            for item in arr.iter().take(60) {
+                let alb_val = item.get("album").unwrap_or(item);
+                if alb_val.get("title").is_some() {
+                    if let Some(a) = parse_album(alb_val) {
+                        out.push(a);
+                    }
+                } else if let Some(id) = item.get("id").and_then(value_as_id) {
+                    missing_ids.push(id);
+                }
+            }
+        }
+        if out.is_empty() && !missing_ids.is_empty() {
+            let joined = missing_ids.join(",");
+            if let Ok(albums_val) = self
+                .post_form("/albums", &[("album-ids", joined.as_str())], Some(token))
+                .await
+            {
+                if let Some(arr) = albums_val.as_array() {
+                    for a in arr {
+                        if let Some(alb) = parse_album(a) {
+                            out.push(alb);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn get_user_liked_artists(
+        &self,
+        token: &str,
+        uid: u64,
+    ) -> Result<Vec<Artist>, ApiError> {
+        let path = format!("/users/{}/likes/artists", uid);
+        let val = self.get_json(&path, Some(token)).await?;
+        let mut out = Vec::new();
+        if let Some(arr) = val.as_array() {
+            for item in arr.iter().take(80) {
+                if let Some(art) = parse_artist(item) {
+                    out.push(art);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn like_album(&self, token: &str, uid: u64, album_id: &str) -> Result<(), ApiError> {
+        let path = format!("/users/{}/likes/albums/add-multiple", uid);
+        let _ = self
+            .post_form(&path, &[("album-ids", album_id)], Some(token))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unlike_album(
+        &self,
+        token: &str,
+        uid: u64,
+        album_id: &str,
+    ) -> Result<(), ApiError> {
+        let path = format!("/users/{}/likes/albums/remove", uid);
+        let _ = self
+            .post_form(&path, &[("album-ids", album_id)], Some(token))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn like_artist(
+        &self,
+        token: &str,
+        uid: u64,
+        artist_id: &str,
+    ) -> Result<(), ApiError> {
+        let path = format!("/users/{}/likes/artists/add-multiple", uid);
+        let _ = self
+            .post_form(&path, &[("artist-ids", artist_id)], Some(token))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unlike_artist(
+        &self,
+        token: &str,
+        uid: u64,
+        artist_id: &str,
+    ) -> Result<(), ApiError> {
+        let path = format!("/users/{}/likes/artists/remove", uid);
+        let _ = self
+            .post_form(&path, &[("artist-ids", artist_id)], Some(token))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn like_playlist(
+        &self,
+        token: &str,
+        uid: u64,
+        owner_uid: &str,
+        kind: &str,
+    ) -> Result<(), ApiError> {
+        let pid = format!("{}:{}", owner_uid, kind);
+        let path = format!("/users/{}/likes/playlists/add-multiple", uid);
+        let _ = self
+            .post_form(&path, &[("playlist-ids", pid.as_str())], Some(token))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unlike_playlist(
+        &self,
+        token: &str,
+        uid: u64,
+        owner_uid: &str,
+        kind: &str,
+    ) -> Result<(), ApiError> {
+        let pid = format!("{}:{}", owner_uid, kind);
+        let path = format!("/users/{}/likes/playlists/remove", uid);
+        let _ = self
+            .post_form(&path, &[("playlist-ids", pid.as_str())], Some(token))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn create_playlist(
+        &self,
+        token: &str,
+        uid: u64,
+        title: &str,
+        visibility: &str,
+    ) -> Result<Playlist, ApiError> {
+        let path = format!("/users/{}/playlists/create", uid);
+        let vis = if visibility == "public" {
+            "public"
+        } else {
+            "private"
+        };
+        let val = self
+            .post_form(&path, &[("title", title.trim()), ("visibility", vis)], Some(token))
+            .await?;
+        parse_playlist(&val).ok_or_else(|| ApiError::Parse("Failed to parse created playlist".into()))
+    }
+
+    pub async fn rename_playlist(
+        &self,
+        token: &str,
+        uid: u64,
+        kind: &str,
+        title: &str,
+    ) -> Result<Playlist, ApiError> {
+        let path = format!("/users/{}/playlists/{}/name", uid, urlencoding::encode(kind));
+        let val = self
+            .post_form(&path, &[("value", title.trim())], Some(token))
+            .await?;
+        parse_playlist(&val).ok_or_else(|| ApiError::Parse("Failed to parse renamed playlist".into()))
+    }
+
+    pub async fn delete_playlist(
+        &self,
+        token: &str,
+        uid: u64,
+        kind: &str,
+    ) -> Result<(), ApiError> {
+        let path = format!(
+            "/users/{}/playlists/{}/delete",
+            uid,
+            urlencoding::encode(kind)
+        );
+        let _ = self.post_form(&path, &[], Some(token)).await?;
+        Ok(())
+    }
+
+    pub async fn add_track_to_playlist(
+        &self,
+        token: &str,
+        uid: u64,
+        kind: &str,
+        revision: i64,
+        track_id: &str,
+        album_id: Option<&str>,
+    ) -> Result<i64, ApiError> {
+        let clean = clean_track_id(track_id);
+        let mut tr_obj = serde_json::json!({ "id": clean });
+        if let Some(aid) = album_id.filter(|s| !s.is_empty()) {
+            tr_obj["albumId"] = Value::String(aid.to_string());
+        }
+        let diff = serde_json::json!([{
+            "op": "insert",
+            "at": 0,
+            "tracks": [tr_obj]
+        }])
+        .to_string();
+        let rev_str = revision.max(1).to_string();
+        let path = format!(
+            "/users/{}/playlists/{}/change-relative",
+            uid,
+            urlencoding::encode(kind)
+        );
+        let val = self
+            .post_form(
+                &path,
+                &[("diff", diff.as_str()), ("revision", rev_str.as_str())],
+                Some(token),
+            )
+            .await?;
+        Ok(val
+            .get("revision")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(revision + 1))
+    }
+
+    pub async fn remove_track_from_playlist(
+        &self,
+        token: &str,
+        uid: u64,
+        kind: &str,
+        revision: i64,
+        index: usize,
+    ) -> Result<i64, ApiError> {
+        let diff = serde_json::json!([{
+            "op": "delete",
+            "from": index,
+            "to": index + 1
+        }])
+        .to_string();
+        let rev_str = revision.max(1).to_string();
+        let path = format!(
+            "/users/{}/playlists/{}/change-relative",
+            uid,
+            urlencoding::encode(kind)
+        );
+        let val = self
+            .post_form(
+                &path,
+                &[("diff", diff.as_str()), ("revision", rev_str.as_str())],
+                Some(token),
+            )
+            .await?;
+        Ok(val
+            .get("revision")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(revision + 1))
     }
 
     // =========================================================================
@@ -1862,6 +2270,7 @@ pub fn parse_playlist(v: &Value) -> Option<Playlist> {
         .get("playlistUuid")
         .and_then(|x| x.as_str())
         .map(String::from);
+    let revision = v.get("revision").and_then(|x| x.as_i64());
     Some(Playlist {
         uid,
         kind,
@@ -1871,6 +2280,7 @@ pub fn parse_playlist(v: &Value) -> Option<Playlist> {
         track_count,
         cover_uri,
         owner_name,
+        revision,
         tracks: Vec::new(),
     })
 }

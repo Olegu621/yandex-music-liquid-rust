@@ -1,4 +1,4 @@
-use crate::crypto::decrypt_yandex_encraw_in_place;
+use crate::crypto::decrypt_yandex_encraw_at_offset;
 use crate::models::{AudioQuality, DownloadEvent, OfflineTrack, Track};
 use crate::storage::AppStorage;
 use crate::yandex_api::YandexMusicClient;
@@ -6,33 +6,56 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use id3::frame::{Picture, PictureType};
 use id3::{Tag, TagLike, Version};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{broadcast, RwLock};
 
-/// Offline track downloader in pure Rust:
-/// Downloads, decrypts AES-128-CTR (`encraw`), embeds ID3v2 tags + album art (for MP3),
-/// and registers the track in the offline library.
+/// Offline track downloader in pure Rust with O(1) streaming RAM usage and instant cancellation:
+/// Streams & decrypts AES-128-CTR (`encraw`) chunk-by-chunk directly to disk,
+/// caches offline cover art + lyrics, embeds ID3v2 tags (for MP3), and registers in offline library.
 pub async fn download_track_offline(
     api: Arc<YandexMusicClient>,
     storage: Arc<AppStorage>,
     events_tx: broadcast::Sender<DownloadEvent>,
+    active_downloads: Arc<RwLock<HashMap<String, DownloadEvent>>>,
     track: Track,
     quality: AudioQuality,
+    cancel_flag: Arc<AtomicBool>,
 ) -> Result<OfflineTrack, String> {
     let tid = track.id.clone();
     let title = track.title.clone();
 
     let emit = |status: &str, progress: f32, codec: Option<String>, error: Option<String>| {
-        let _ = events_tx.send(DownloadEvent {
+        let ev = DownloadEvent {
             track_id: tid.clone(),
             title: title.clone(),
             status: status.to_string(),
             progress,
             codec,
             error,
+        };
+        let active_ref = active_downloads.clone();
+        let tid_c = tid.clone();
+        let terminal = matches!(status, "done" | "error" | "cancelled");
+        let ev_clone = ev.clone();
+        tokio::spawn(async move {
+            let mut map = active_ref.write().await;
+            if terminal {
+                map.remove(&tid_c);
+            } else {
+                map.insert(tid_c, ev_clone);
+            }
         });
+        let _ = events_tx.send(ev);
     };
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        emit("cancelled", 0.0, None, None);
+        return Err("Cancelled".to_string());
+    }
 
     emit("queued", 0.02, None, None);
 
@@ -45,6 +68,11 @@ pub async fn download_track_offline(
             e.to_string()
         })?;
 
+    if cancel_flag.load(Ordering::Relaxed) {
+        emit("cancelled", 0.0, Some(resolved.codec.clone()), None);
+        return Err("Cancelled".to_string());
+    }
+
     let codec_low = resolved.codec.to_ascii_lowercase();
     let ext = if codec_low.contains("mp4") {
         "m4a"
@@ -56,7 +84,7 @@ pub async fn download_track_offline(
         "mp3"
     };
 
-    emit("downloading", 0.08, Some(resolved.codec.clone()), None);
+    emit("downloading", 0.06, Some(resolved.codec.clone()), None);
 
     let resp = api
         .http()
@@ -74,34 +102,6 @@ pub async fn download_track_offline(
         return Err(msg);
     }
 
-    let total_len = resp.content_length().unwrap_or(0);
-    let mut data = Vec::with_capacity(total_len.min(64 * 1024 * 1024) as usize);
-    let mut stream = resp.bytes_stream();
-    let mut last_emit = 0.08f32;
-
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| {
-            emit("error", last_emit, Some(resolved.codec.clone()), Some(e.to_string()));
-            e.to_string()
-        })?;
-        data.extend_from_slice(&chunk);
-        if total_len > 0 {
-            let p = 0.08 + 0.72 * ((data.len() as f32) / (total_len as f32)).min(1.0);
-            if p - last_emit >= 0.06 {
-                last_emit = p;
-                emit("downloading", p, Some(resolved.codec.clone()), None);
-            }
-        }
-    }
-
-    if let Some(hex_key) = &resolved.encryption_key_hex {
-        emit("decrypting", 0.84, Some(resolved.codec.clone()), None);
-        decrypt_yandex_encraw_in_place(&mut data, hex_key).map_err(|e| {
-            emit("error", 0.84, Some(resolved.codec.clone()), Some(e.to_string()));
-            e.to_string()
-        })?;
-    }
-
     let artists_str = if track.artists.is_empty() {
         "Unknown Artist".to_string()
     } else {
@@ -115,31 +115,109 @@ pub async fn download_track_offline(
 
     let safe_name = sanitize_filename(&format!("{} - {}", artists_str, track.title));
     let out_path: PathBuf = storage.music_dir.join(format!("{}.{}", safe_name, ext));
+    let tmp_path: PathBuf = storage.music_dir.join(format!("{}.{}.part", safe_name, ext));
 
-    tokio::fs::write(&out_path, &data).await.map_err(|e| {
-        emit("error", 0.90, Some(resolved.codec.clone()), Some(e.to_string()));
+    let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|e| {
+        emit("error", 0.06, Some(resolved.codec.clone()), Some(e.to_string()));
         e.to_string()
     })?;
 
+    let total_len = resp.content_length().unwrap_or(0);
+    let mut written: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    let mut last_emit = 0.06f32;
+
+    while let Some(chunk_res) = stream.next().await {
+        if cancel_flag.load(Ordering::Relaxed) {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            emit("cancelled", last_emit, Some(resolved.codec.clone()), None);
+            return Err("Cancelled".to_string());
+        }
+
+        let mut buf = chunk_res
+            .map_err(|e| {
+                emit("error", last_emit, Some(resolved.codec.clone()), Some(e.to_string()));
+                e.to_string()
+            })?
+            .to_vec();
+
+        if let Some(hex_key) = &resolved.encryption_key_hex {
+            if let Err(e) = decrypt_yandex_encraw_at_offset(&mut buf, hex_key, written) {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                emit("error", last_emit, Some(resolved.codec.clone()), Some(e.to_string()));
+                return Err(e.to_string());
+            }
+        }
+
+        if let Err(e) = file.write_all(&buf).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            emit("error", last_emit, Some(resolved.codec.clone()), Some(e.to_string()));
+            return Err(e.to_string());
+        }
+
+        written += buf.len() as u64;
+        if total_len > 0 {
+            let p = 0.06 + 0.84 * ((written as f32) / (total_len as f32)).min(1.0);
+            if p - last_emit >= 0.05 {
+                last_emit = p;
+                emit("downloading", p, Some(resolved.codec.clone()), None);
+            }
+        }
+    }
+
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        emit("error", 0.90, Some(resolved.codec.clone()), Some(e.to_string()));
+        return Err(e.to_string());
+    }
+    drop(file);
+
+    if let Err(e) = tokio::fs::rename(&tmp_path, &out_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        emit("error", 0.91, Some(resolved.codec.clone()), Some(e.to_string()));
+        return Err(e.to_string());
+    }
+
+    // Download & persist cover art for offline playback (survives Airplane Mode & cache clears!)
+    let mut cover_data_600: Option<Vec<u8>> = None;
+    if let Some(uri) = &track.cover_uri {
+        let clean = uri.trim_start_matches("https://").trim_start_matches("http://");
+        let url_600 = format!("https://{}", clean.replace("%%", "600x600"));
+        if let Ok(resp) = api.http().get(&url_600).send().await {
+            if resp.status().is_success() {
+                if let Ok(b) = resp.bytes().await {
+                    storage.save_offline_cover(clean, "600x600", &b).await;
+                    cover_data_600 = Some(b.to_vec());
+                }
+            }
+        }
+        let url_100 = format!("https://{}", clean.replace("%%", "100x100"));
+        if let Ok(resp) = api.http().get(&url_100).send().await {
+            if resp.status().is_success() {
+                if let Ok(b) = resp.bytes().await {
+                    storage.save_offline_cover(clean, "100x100", &b).await;
+                }
+            }
+        }
+    }
+
+    // Opportunistically cache lyrics for offline karaoke
+    if storage.get_cached_lyrics(&tid).await.is_none() {
+        if let Ok(lyr) = api.fetch_yandex_lyrics(token.as_deref(), &tid).await {
+            if !lyr.lines.is_empty() || lyr.plain.is_some() {
+                storage.save_cached_lyrics(&tid, &lyr).await;
+            }
+        }
+    }
+
     // Embed ID3v2 tags + cover artwork for MP3 files (pure Rust, zero ffmpeg required)
     if ext == "mp3" {
-        emit("tagging", 0.93, Some(resolved.codec.clone()), None);
-        let cover_bytes = if let Some(uri) = &track.cover_uri {
-            let cover_url = format!("https://{}", uri.replace("%%", "600x600"));
-            api.http()
-                .get(&cover_url)
-                .send()
-                .await
-                .ok()
-                .and_then(|r| if r.status().is_success() { Some(r) } else { None })
-                .map(|r| r.bytes())
-        } else {
-            None
-        };
-        let cover_data = match cover_bytes {
-            Some(fut) => fut.await.ok().map(|b| b.to_vec()),
-            None => None,
-        };
+        emit("tagging", 0.94, Some(resolved.codec.clone()), None);
+        let cover_data = cover_data_600;
         let path_clone = out_path.clone();
         let track_clone = track.clone();
         let artists_clone = artists_str.clone();
@@ -171,7 +249,7 @@ pub async fn download_track_offline(
 
     let size_bytes = std::fs::metadata(&out_path)
         .map(|m| m.len())
-        .unwrap_or(data.len() as u64);
+        .unwrap_or(written);
 
     let mut saved_track = track;
     saved_track.offline = true;

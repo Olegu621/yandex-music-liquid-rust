@@ -126,6 +126,8 @@ pub struct Playlist {
     #[serde(default)]
     pub owner_name: Option<String>,
     #[serde(default)]
+    pub revision: Option<i64>,
+    #[serde(default)]
     pub tracks: Vec<Track>,
 }
 
@@ -159,6 +161,10 @@ pub struct HomeFeed {
 #[serde(rename_all = "camelCase")]
 pub struct SearchResults {
     pub query: String,
+    #[serde(default)]
+    pub page: u32,
+    #[serde(default)]
+    pub has_more: bool,
     pub tracks: Vec<Track>,
     pub albums: Vec<Album>,
     pub artists: Vec<Artist>,
@@ -185,7 +191,17 @@ pub struct ArtistDetail {
 #[serde(rename_all = "camelCase")]
 pub struct CollectionData {
     pub liked_tracks: Vec<Track>,
+    #[serde(default)]
+    pub total_liked_count: usize,
+    #[serde(default)]
+    pub liked_has_more: bool,
     pub playlists: Vec<Playlist>,
+    #[serde(default)]
+    pub liked_albums: Vec<Album>,
+    #[serde(default)]
+    pub liked_artists: Vec<Artist>,
+    #[serde(default)]
+    pub history: Vec<Track>,
     pub offline_tracks: Vec<OfflineTrack>,
 }
 
@@ -264,6 +280,22 @@ pub struct AppSettings {
     pub auto_best_quality: bool,
     #[serde(default)]
     pub quality: AudioQuality,
+    #[serde(default = "default_mobile_quality")]
+    pub mobile_quality: AudioQuality,
+    #[serde(default)]
+    pub wifi_only_download: bool,
+    #[serde(default)]
+    pub eco_mode: bool,
+    #[serde(default = "default_true")]
+    pub haptics_enabled: bool,
+    #[serde(default = "default_true")]
+    pub eq_enabled: bool,
+    #[serde(default)]
+    pub loudness_norm: bool,
+    #[serde(default = "default_true")]
+    pub lock_portrait: bool,
+    #[serde(default)]
+    pub crossfade_ms: u32,
     #[serde(default)]
     pub custom_theme_enabled: bool,
     #[serde(default = "default_accent")]
@@ -300,10 +332,20 @@ pub struct AppSettings {
     pub vibe_energy: String,
     #[serde(default)]
     pub vibe_diversity: String,
+    #[serde(default = "default_all")]
+    pub vibe_language: String,
+    #[serde(default = "default_all")]
+    pub vibe_activity: String,
 }
 
 fn default_true() -> bool {
     true
+}
+fn default_mobile_quality() -> AudioQuality {
+    AudioQuality::Nq
+}
+fn default_all() -> String {
+    "all".to_string()
 }
 fn default_accent() -> String {
     "#48A9FF".to_string()
@@ -332,6 +374,14 @@ impl Default for AppSettings {
         Self {
             auto_best_quality: true,
             quality: AudioQuality::Lossless,
+            mobile_quality: AudioQuality::Nq,
+            wifi_only_download: false,
+            eco_mode: false,
+            haptics_enabled: true,
+            eq_enabled: true,
+            loudness_norm: false,
+            lock_portrait: true,
+            crossfade_ms: 0,
             custom_theme_enabled: false,
             accent_color: default_accent(),
             dynamic_cover_aura: true,
@@ -350,6 +400,8 @@ impl Default for AppSettings {
             vibe_mood: "all".to_string(),
             vibe_energy: "all".to_string(),
             vibe_diversity: "default".to_string(),
+            vibe_language: "all".to_string(),
+            vibe_activity: "all".to_string(),
         }
     }
 }
@@ -413,4 +465,40 @@ pub struct DeviceCodeSession {
     pub verification_url: String,
     pub interval: u64,
     pub expires_in: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackSnapshot {
+    #[serde(default)]
+    pub queue: Vec<Track>,
+    #[serde(default)]
+    pub queue_index: i32,
+    #[serde(default)]
+    pub position_ms: u64,
+    #[serde(default)]
+    pub source_title: String,
+    #[serde(default)]
+    pub is_vibe_mode: bool,
+    #[serde(default)]
+    pub vibe_session_id: Option<String>,
+    #[serde(default)]
+    pub vibe_batch_id: Option<String>,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub repeat: String,
+    #[serde(default)]
+    pub speed_idx: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheStats {
+    pub stream_bytes: u64,
+    pub stream_count: usize,
+    pub cover_bytes: u64,
+    pub cover_count: usize,
+    pub offline_bytes: u64,
+    pub offline_count: usize,
 }

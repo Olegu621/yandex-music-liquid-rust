@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <!-- Procedural SDF Optical Edge-Refraction & Dome Lens SVG Filters -->
+  <!-- Procedural SDF Optical Edge-Refraction & Dome Lens SVG Filters (Snell's Law n1=1.0 -> n2=1.52) -->
   <svg class="svg-defs" aria-hidden="true" width="0" height="0">
     <defs>
       <filter id="lg-sdf-pill" x="0%" y="0%" width="100%" height="100%" color-interpolation-filters="sRGB">
@@ -56,15 +56,39 @@
       </div>
     </header>
 
+    <!-- Pull-to-Refresh Pill Indicator -->
+    <div id="ptr-indicator" class="ptr-indicator" aria-hidden="true">
+      <span class="ptr-spinner"></span>
+      <span id="ptr-text">Потяните для обновления</span>
+    </div>
+
     <!-- Scrollable Main Viewport -->
     <main id="main-scroll" class="main-viewport">
       <!-- TAB 1: ГЛАВНАЯ (1:1 Yandex Music: Моя волна + Для вас + Новые релизы + Чарт) -->
       <section id="view-home" class="tab-view active">
+        <!-- Offline Recovery Banner (hidden when online) -->
+        <div id="home-offline-card" class="sec hidden" style="padding-top:10px">
+          <div class="lg" style="border-radius:22px">
+            <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
+            <div class="lg-body auth-box">
+              <h3>Нет подключения к сети</h3>
+              <p>Не удалось загрузить ленту. Вы можете слушать скачанные треки офлайн или повторить попытку.</p>
+              <div class="btn-row">
+                <button id="btn-offline-go" class="ym-btn-primary">Открыть скачанные</button>
+                <button id="btn-offline-retry" class="ym-btn-ghost">Повторить</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div class="vibe-stage" id="vibe-stage">
           <button id="btn-vibe-play" class="vibe-play-row" aria-label="Моя волна">
-            <svg id="vibe-play-icon" width="28" height="28" viewBox="0 0 24 24" fill="#fff">
-              <path d="M7 4.5v15l13-7.5z"/>
-            </svg>
+            <span class="vibe-icon-wrap">
+              <svg id="vibe-play-icon" width="28" height="28" viewBox="0 0 24 24" fill="#fff">
+                <path d="M7 4.5v15l13-7.5z"/>
+              </svg>
+              <span id="vibe-spinner" class="inline-spinner hidden"></span>
+            </span>
             <span class="vibe-heading">Моя волна</span>
           </button>
 
@@ -80,7 +104,7 @@
 
           <div class="vibe-next-hint" id="vibe-next-wrap">
             <span>Далее будут:</span>
-            <strong id="vibe-next-artists">Загрузка потока…</strong>
+            <div id="vibe-next-artists" class="vibe-artist-links">Загрузка потока…</div>
           </div>
         </div>
 
@@ -92,7 +116,10 @@
 
         <!-- Новые релизы -->
         <div class="sec">
-          <div class="sec-head"><h2>Новые релизы</h2></div>
+          <div class="sec-head">
+            <h2>Новые релизы</h2>
+            <button id="btn-all-releases" class="sec-action">Все</button>
+          </div>
           <div id="releases-row" class="h-row">
             <div class="skel-card"></div>
             <div class="skel-card"></div>
@@ -106,7 +133,7 @@
             <h2 id="chart-title">Чарт</h2>
             <button id="btn-play-chart" class="sec-action">Слушать</button>
           </div>
-          <div class="lg" style="border-radius:22px">
+          <div class="lg lg-list-card" style="border-radius:22px">
             <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
             <div id="chart-list" class="lg-body track-list">
               <div class="skel-row"></div>
@@ -125,26 +152,34 @@
             <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
             <div class="lg-body search-inner">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity="0.65"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-              <input id="search-input" type="search" placeholder="Трек, альбом, исполнитель" autocomplete="off" spellcheck="false" />
+              <input id="search-input" type="search" enterkeyhint="search" placeholder="Трек, альбом, исполнитель" autocomplete="off" spellcheck="false" />
               <button id="btn-search-clear" class="search-clear hidden" aria-label="Очистить">✕</button>
             </div>
           </div>
 
+          <!-- Live Autocomplete Suggestions -->
+          <div id="search-suggest-box" class="suggest-box hidden"></div>
+
           <div id="search-idle">
             <div id="search-history-sec" class="sub-sec hidden">
-              <div class="sec-head"><h3>Недавние</h3></div>
+              <div class="sec-head">
+                <h3>Недавние</h3>
+                <button id="btn-clear-search-history" class="sec-action">Очистить</button>
+              </div>
               <div id="search-history-chips" class="chip-wrap"></div>
             </div>
 
             <div class="sub-sec">
-              <div class="sec-head"><h3>Жанры и подборки</h3></div>
+              <div class="sec-head"><h3>Жанры и станции</h3></div>
               <div class="genre-grid">
-                <button class="lg genre-tile" data-q="Хип-хоп" style="border-radius:20px"><div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div><div class="lg-body genre-body"><span class="genre-dot" style="background:#f59e0b"></span><div><strong>Хип-хоп</strong><small>Русский и мировой</small></div></div></button>
-                <button class="lg genre-tile" data-q="Электроника" style="border-radius:20px"><div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div><div class="lg-body genre-body"><span class="genre-dot" style="background:#38bdf8"></span><div><strong>Электроника</strong><small>Хаус, фонк, синт</small></div></div></button>
-                <button class="lg genre-tile" data-q="Инди рок" style="border-radius:20px"><div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div><div class="lg-body genre-body"><span class="genre-dot" style="background:#34d399"></span><div><strong>Инди и рок</strong><small>Гитары и атмосфера</small></div></div></button>
-                <button class="lg genre-tile" data-q="Поп музыка" style="border-radius:20px"><div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div><div class="lg-body genre-body"><span class="genre-dot" style="background:#f472b6"></span><div><strong>Поп</strong><small>Главные хиты</small></div></div></button>
-                <button class="lg genre-tile" data-q="Lo-Fi Chill" style="border-radius:20px"><div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div><div class="lg-body genre-body"><span class="genre-dot" style="background:#a78bfa"></span><div><strong>Спокойное</strong><small>Фокус и отдых</small></div></div></button>
-                <button class="lg genre-tile" data-q="Phonk" style="border-radius:20px"><div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div><div class="lg-body genre-body"><span class="genre-dot" style="background:#ef4444"></span><div><strong>Phonk</strong><small>Энергия и бас</small></div></div></button>
+                <button class="lg genre-tile" data-tag="rusrap" data-q="Хип-хоп" style="border-radius:20px"><div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div><div class="lg-body genre-body"><span class="genre-dot" style="background:#f59e0b"></span><div><strong>Хип-хоп</strong><small>Русский и мировой</small></div></div></button>
+                <button class="lg genre-tile" data-tag="electronics" data-q="Электроника" style="border-radius:20px"><div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div><div class="lg-body genre-body"><span class="genre-dot" style="background:#38bdf8"></span><div><strong>Электроника</strong><small>Хаус, дип, синт</small></div></div></button>
+                <button class="lg genre-tile" data-tag="indie" data-q="Инди и рок" style="border-radius:20px"><div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div><div class="lg-body genre-body"><span class="genre-dot" style="background:#34d399"></span><div><strong>Инди и рок</strong><small>Гитары и атмосфера</small></div></div></button>
+                <button class="lg genre-tile" data-tag="pop" data-q="Поп" style="border-radius:20px"><div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div><div class="lg-body genre-body"><span class="genre-dot" style="background:#f472b6"></span><div><strong>Поп</strong><small>Главные хиты</small></div></div></button>
+                <button class="lg genre-tile" data-tag="relax" data-q="Спокойное" style="border-radius:20px"><div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div><div class="lg-body genre-body"><span class="genre-dot" style="background:#a78bfa"></span><div><strong>Спокойное</strong><small>Фокус и отдых</small></div></div></button>
+                <button class="lg genre-tile" data-tag="phonk" data-q="Phonk" style="border-radius:20px"><div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div><div class="lg-body genre-body"><span class="genre-dot" style="background:#ef4444"></span><div><strong>Phonk</strong><small>Энергия и бас</small></div></div></button>
+                <button class="lg genre-tile" data-tag="rock" data-q="Рок" style="border-radius:20px"><div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div><div class="lg-body genre-body"><span class="genre-dot" style="background:#fb923c"></span><div><strong>Рок и метал</strong><small>Драйв и классика</small></div></div></button>
+                <button class="lg genre-tile" data-tag="classical" data-q="Классика" style="border-radius:20px"><div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div><div class="lg-body genre-body"><span class="genre-dot" style="background:#60a5fa"></span><div><strong>Классика</strong><small>Инструментал и кино</small></div></div></button>
               </div>
             </div>
           </div>
@@ -152,14 +187,17 @@
           <div id="search-results-wrap" class="hidden">
             <div class="lg lg-pill seg-pill" style="border-radius:999px" id="search-filters">
               <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
-              <div class="lg-body seg-row">
+              <div class="lg-body seg-row has-indicator seg-scroll">
+                <div class="seg-indicator" aria-hidden="true"></div>
                 <button class="seg-btn active" data-filter="all">Всё</button>
                 <button class="seg-btn" data-filter="tracks">Треки</button>
                 <button class="seg-btn" data-filter="artists">Артисты</button>
                 <button class="seg-btn" data-filter="albums">Альбомы</button>
+                <button class="seg-btn" data-filter="playlists">Плейлисты</button>
               </div>
             </div>
             <div id="search-results-body"></div>
+            <button id="btn-search-more" class="ym-btn-ghost full-w hidden" style="margin-top:12px">Показать ещё</button>
           </div>
         </div>
       </section>
@@ -206,9 +244,13 @@
           <!-- Collection Sub-tabs -->
           <div class="lg lg-pill seg-pill" style="border-radius:999px" id="col-tabs">
             <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
-            <div class="lg-body seg-row">
+            <div class="lg-body seg-row has-indicator seg-scroll">
+              <div class="seg-indicator" aria-hidden="true"></div>
               <button class="seg-btn active" data-col="likes">Треки</button>
               <button class="seg-btn" data-col="playlists">Плейлисты</button>
+              <button class="seg-btn" data-col="artists">Артисты</button>
+              <button class="seg-btn" data-col="albums">Альбомы</button>
+              <button class="seg-btn" data-col="history">История</button>
               <button class="seg-btn" data-col="offline">Скачанные</button>
             </div>
           </div>
@@ -219,27 +261,62 @@
                 <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
                 <div class="lg-body search-inner" style="padding:8px 14px">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" opacity="0.6"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                  <input id="likes-search-input" type="search" placeholder="Найти в любимых" autocomplete="off" />
+                  <input id="likes-search-input" type="search" enterkeyhint="search" placeholder="Найти в любимых" autocomplete="off" />
+                  <button id="btn-likes-search-clear" class="search-clear hidden" aria-label="Очистить">✕</button>
                 </div>
               </div>
               <button id="btn-dl-likes" class="sec-action hidden">Скачать</button>
             </div>
-            <div class="lg" style="border-radius:22px">
+            <div class="chip-wrap sort-row" id="likes-sort-row">
+              <button class="chip on" data-sort="newest">Новые</button>
+              <button class="chip" data-sort="oldest">Старые</button>
+              <button class="chip" data-sort="title">По названию</button>
+              <button class="chip" data-sort="artist">По артисту</button>
+              <button class="chip" data-sort="offline">Офлайн</button>
+            </div>
+            <div class="lg lg-list-card" style="border-radius:22px">
               <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
               <div id="likes-list" class="lg-body track-list"></div>
             </div>
+            <button id="btn-likes-more" class="ym-btn-ghost full-w hidden" style="margin-top:12px">Загрузить ещё</button>
           </div>
 
           <div id="col-panel-playlists" class="hidden">
+            <div class="sec-head">
+              <h3>Мои плейлисты</h3>
+              <button id="btn-create-playlist" class="sec-action">+ Создать</button>
+            </div>
             <div id="playlists-grid" class="album-grid"></div>
+          </div>
+
+          <div id="col-panel-artists" class="hidden">
+            <div id="liked-artists-grid" class="artist-grid"></div>
+          </div>
+
+          <div id="col-panel-albums" class="hidden">
+            <div id="liked-albums-grid" class="album-grid"></div>
+          </div>
+
+          <div id="col-panel-history" class="hidden">
+            <div class="sec-head">
+              <h3>Недавно слушали</h3>
+              <button id="btn-clear-history" class="sec-action">Очистить</button>
+            </div>
+            <div class="lg lg-list-card" style="border-radius:22px">
+              <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
+              <div id="history-list" class="lg-body track-list"></div>
+            </div>
           </div>
 
           <div id="col-panel-offline" class="hidden">
             <div class="sec-head">
               <h3>Скачанные треки</h3>
-              <span id="offline-meta" class="sec-muted">0</span>
+              <div style="display:flex;align-items:center;gap:8px">
+                <span id="offline-meta" class="sec-muted">0</span>
+                <button id="btn-del-all-offline" class="sec-action hidden">Удалить все</button>
+              </div>
             </div>
-            <div class="lg" style="border-radius:22px">
+            <div class="lg lg-list-card" style="border-radius:22px">
               <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
               <div id="offline-list" class="lg-body track-list"></div>
             </div>
@@ -249,24 +326,25 @@
     </main>
 
     <!-- FLOATING BOTTOM CHROME: FULLY ROUNDED (999px) BORDERLESS SDF LIQUID GLASS! -->
-    <div class="bottom-chrome">
-      <!-- Mini-Player: 999px Full Pill, ♡ left · Title/Artist · Download + Pause right -->
+    <div class="bottom-chrome" id="bottom-chrome">
+      <!-- Mini-Player: 999px Full Pill, Cover · Title/Artist · ♡ · Play/Pause · Next -->
       <div id="mini-player" class="lg lg-pill mini-player hidden" style="border-radius:999px">
         <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
         <div class="mini-progress"><i id="mini-progress-fill"></i></div>
         <div class="lg-body mini-inner" id="mini-tap">
-          <button id="btn-mini-like" class="mini-btn" aria-label="Нравится">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
-          </button>
+          <img id="mini-cover" class="mini-cover" alt="" />
           <div class="mini-meta">
             <div id="mini-title" class="mini-title"></div>
             <div id="mini-artist" class="mini-artist"></div>
           </div>
-          <button id="btn-mini-dl" class="mini-btn" aria-label="Скачать">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <button id="btn-mini-like" class="mini-btn" aria-label="Нравится">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
           </button>
           <button id="btn-mini-play" class="mini-btn" aria-label="Пауза / Играть">
             <svg id="mini-play-svg" width="21" height="21" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>
+          </button>
+          <button id="btn-mini-next" class="mini-btn" aria-label="Следующий трек">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM15.8 6v12H18V6h-2.2z"/></svg>
           </button>
         </div>
       </div>
@@ -274,7 +352,8 @@
       <!-- Bottom Dock: 999px Full Pill, 3 clean tabs (БЕЗ ДЕТЕЙ!) -->
       <nav class="lg lg-pill bottom-dock" style="border-radius:999px" aria-label="Навигация">
         <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
-        <div class="lg-body dock-grid">
+        <div class="lg-body dock-grid has-indicator" id="dock-grid">
+          <div class="dock-indicator" id="dock-indicator" aria-hidden="true"></div>
           <button class="dock-btn active" data-tab="home">
             <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M13 7v6.5a2 2 0 1 1-1.5-1.93V8.2L16 7" stroke-linecap="round" stroke-linejoin="round"/></svg>
             <span>Главная</span>
@@ -292,8 +371,8 @@
     </div>
   </div>
 
-  <!-- SLIDE-OVER DETAIL OVERLAY (Album / Artist / Playlist) -->
-  <div id="detail-overlay" class="detail-overlay hidden">
+  <!-- SLIDE-OVER DETAIL OVERLAY (Album / Artist / Playlist / Genre / Releases) -->
+  <div id="detail-overlay" class="detail-overlay">
     <div class="detail-topbar">
       <button id="btn-detail-back" class="fp-clean-btn" aria-label="Назад">
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="15 18 9 12 15 6"/></svg>
@@ -327,6 +406,12 @@
         </button>
       </div>
 
+      <!-- One-time subtle gesture tip -->
+      <div id="fp-gesture-hint" class="gesture-hint hidden">
+        <span>Свайп обложки — трек · Свайп вниз — свернуть</span>
+        <button id="btn-dismiss-hint" aria-label="Понятно">✕</button>
+      </div>
+
       <!-- Mode 1: Rounded-Square Cover Artwork -->
       <div id="fp-art-view" class="fp-art-stage">
         <div id="fp-cover-box" class="fp-cover paused">
@@ -335,41 +420,48 @@
       </div>
 
       <!-- Mode 2: Synced Karaoke Lyrics -->
-      <div id="fp-lyrics-view" class="fp-subpanel hidden">
+      <div id="fp-lyrics-view" class="fp-subpanel hidden" style="position:relative">
         <div class="fp-subpanel-head">
           <span id="lyrics-source-lbl">Текст песни</span>
+          <span class="sec-muted">Удерживайте строку, чтобы скопировать</span>
         </div>
         <div id="lyrics-scroll" class="lyrics-scroll">
           <div class="empty-msg">Текст загружается…</div>
         </div>
+        <button id="btn-lyrics-resync" class="lyrics-resync-pill hidden">Вернуться к строке</button>
       </div>
 
-      <!-- Mode 3: Up Next Queue -->
+      <!-- Mode 3: Up Next Editable Queue -->
       <div id="fp-queue-view" class="fp-subpanel hidden">
-        <div class="fp-subpanel-head">
-          <span>Очередь</span>
-          <span id="queue-count-lbl">0</span>
+        <div class="fp-subpanel-head" style="align-items:center">
+          <span>Очередь · <strong id="queue-count-lbl">0</strong></span>
+          <button id="btn-queue-clear-upnext" class="sec-action" style="padding:4px 10px;font-size:0.72rem">Очистить далее</button>
         </div>
         <div id="queue-list" class="queue-scroll track-list"></div>
       </div>
 
-      <!-- Title + Artist + Minimal Heart -->
+      <!-- Title + Artist (clickable!) + Dislike + Heart -->
       <div class="fp-meta-row">
         <div class="fp-meta-text">
-          <div id="fp-title" class="fp-title">Не выбрано</div>
-          <div id="fp-artist" class="fp-artist">Яндекс Музыка</div>
+          <div id="fp-title" class="fp-title clickable">Не выбрано</div>
+          <div id="fp-artist" class="fp-artist clickable">Яндекс Музыка</div>
         </div>
-        <button id="btn-fp-like" class="fp-heart-btn" aria-label="Нравится">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
-        </button>
+        <div class="fp-meta-actions">
+          <button id="btn-fp-dislike" class="fp-heart-btn fp-dislike-btn" aria-label="Не нравится">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm7-13h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17"/></svg>
+          </button>
+          <button id="btn-fp-like" class="fp-heart-btn" aria-label="Нравится">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
+          </button>
+        </div>
       </div>
 
       <!-- Material 3 Vertical-Pill Scrubber -->
       <div class="fp-scrub">
         <div class="m3-scrubber" id="m3-scrubber">
-          <div class="m3-played" id="m3-played"></div>
-          <div class="m3-handle"></div>
           <div class="m3-rest"></div>
+          <div class="m3-played" id="m3-played"></div>
+          <div class="m3-handle" id="m3-handle"></div>
         </div>
         <div class="scrub-times">
           <span id="time-current">0:00</span>
@@ -397,6 +489,7 @@
             <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
             <button id="btn-play-main" class="lg-body t-btn" style="width:100%;height:100%" aria-label="Играть / Пауза">
               <svg id="main-play-svg" width="30" height="30" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l13-7.5z"/></svg>
+              <span id="fp-play-spinner" class="play-spinner hidden"></span>
             </button>
           </div>
         </div>
@@ -410,6 +503,7 @@
 
         <button id="btn-repeat" class="t-btn" style="width:38px;height:38px" aria-label="Повтор">
           <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+          <span id="repeat-one-badge" class="repeat-one-badge hidden">1</span>
         </button>
       </div>
 
@@ -466,6 +560,28 @@
             <button class="chip" data-div="discover">Незнакомое</button>
             <button class="chip" data-div="popular">Популярное</button>
           </div>
+
+          <div class="sheet-label">Язык</div>
+          <div class="chip-wrap" id="vibe-lang-group">
+            <button class="chip on" data-lang="all">Любой</button>
+            <button class="chip" data-lang="russian">Русский</button>
+            <button class="chip" data-lang="not-russian">Иностранный</button>
+          </div>
+
+          <div class="sheet-label">Под занятие</div>
+          <div class="chip-wrap" id="vibe-act-group">
+            <button class="chip on" data-act="all">Любое</button>
+            <button class="chip" data-act="wake-up">Проснуться</button>
+            <button class="chip" data-act="work">Работа</button>
+            <button class="chip" data-act="workout">Тренировка</button>
+            <button class="chip" data-act="road">В дороге</button>
+            <button class="chip" data-act="sleep">Сон</button>
+          </div>
+
+          <div class="btn-row" style="margin-top:16px">
+            <button id="btn-reset-tune" class="ym-btn-ghost">Сбросить</button>
+            <button id="btn-apply-tune" class="ym-btn-primary">Применить</button>
+          </div>
         </div>
       </div>
     </div>
@@ -483,7 +599,12 @@
             <button id="btn-close-pmenu" class="sheet-close">✕</button>
           </div>
           <div class="menu-list">
+            <button id="pmenu-vibe-track" class="menu-row"><span>Моя волна по треку</span><span>✦</span></button>
+            <button id="pmenu-add-pl" class="menu-row"><span>Добавить в плейлист</span><span>＋</span></button>
+            <button id="pmenu-artist" class="menu-row"><span>Перейти к исполнителю</span><span>›</span></button>
+            <button id="pmenu-album" class="menu-row"><span>Перейти к альбому</span><span>›</span></button>
             <button id="pmenu-download" class="menu-row"><span>Скачать офлайн</span><span>⬇</span></button>
+            <button id="pmenu-share" class="menu-row"><span>Поделиться</span><span>↗</span></button>
             <button id="pmenu-sleep" class="menu-row"><span>Таймер сна</span><span id="pmenu-sleep-val">Выкл</span></button>
             <button id="pmenu-eq" class="menu-row"><span>Эквалайзер и настройки</span><span>›</span></button>
           </div>
@@ -492,8 +613,56 @@
     </div>
   </div>
 
+  <!-- BOTTOM SHEET: TRACK CONTEXT MENU (⋮ on any track row) -->
+  <div id="track-menu-sheet" class="sheet">
+    <div class="sheet-card">
+      <div class="lg" style="border-radius:28px">
+        <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
+        <div class="lg-body sheet-inner">
+          <div class="sheet-grab"></div>
+          <div class="sheet-head">
+            <h3 id="tmenu-title">Трек</h3>
+            <button id="btn-close-tmenu" class="sheet-close">✕</button>
+          </div>
+          <div class="menu-list">
+            <button id="tmenu-play-next" class="menu-row"><span>Играть следующим</span><span>↳</span></button>
+            <button id="tmenu-add-queue" class="menu-row"><span>Добавить в конец очереди</span><span>＋</span></button>
+            <button id="tmenu-vibe" class="menu-row"><span>Волна по этому треку</span><span>✦</span></button>
+            <button id="tmenu-add-pl" class="menu-row"><span>Добавить в плейлист</span><span>♫</span></button>
+            <button id="tmenu-artist" class="menu-row"><span>Перейти к исполнителю</span><span>›</span></button>
+            <button id="tmenu-album" class="menu-row"><span>Перейти к альбому</span><span>›</span></button>
+            <button id="tmenu-download" class="menu-row"><span>Скачать офлайн</span><span>⬇</span></button>
+            <button id="tmenu-share" class="menu-row"><span>Поделиться</span><span>↗</span></button>
+            <button id="tmenu-dislike" class="menu-row"><span>Не нравится</span><span>✕</span></button>
+            <button id="tmenu-remove-pl" class="menu-row hidden" style="color:#fca5a5"><span>Убрать из плейлиста</span><span>✕</span></button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- BOTTOM SHEET: PLAYLIST PICKER (Add track to playlist) -->
+  <div id="playlist-picker-sheet" class="sheet">
+    <div class="sheet-card">
+      <div class="lg" style="border-radius:28px">
+        <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
+        <div class="lg-body sheet-inner">
+          <div class="sheet-grab"></div>
+          <div class="sheet-head">
+            <h3>Добавить в плейлист</h3>
+            <button id="btn-close-plpicker" class="sheet-close">✕</button>
+          </div>
+          <div id="plpicker-list" class="menu-list"></div>
+          <div class="btn-row" style="margin-top:12px">
+            <button id="btn-plpicker-new" class="ym-btn-primary">+ Новый плейлист</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- FULL OVERLAY: ПРОФИЛЬ И НАСТРОЙКИ -->
-  <div id="settings-sheet" class="settings-overlay hidden">
+  <div id="settings-sheet" class="settings-overlay">
     <div class="detail-topbar">
       <button id="btn-close-settings" class="fp-clean-btn" aria-label="Закрыть">
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="15 18 9 12 15 6"/></svg>
@@ -516,30 +685,57 @@
             </div>
             <span id="set-plus-badge" class="plus-tag hidden">PLUS</span>
           </div>
-          <div class="btn-row">
+          <div id="set-nonplus-note" class="notice-pill hidden">Без активного Яндекс Плюса для большинства треков доступно только 30-сек. превью.</div>
+          <div id="set-guest-btns" class="btn-row">
             <button id="btn-set-oauth" class="ym-btn-primary">Войти через Яндекс</button>
             <button id="btn-set-token" class="ym-btn-ghost">По токену</button>
           </div>
-          <div id="set-auth-extra" class="btn-row hidden">
-            <button id="btn-copy-token" class="ym-btn-ghost">Скопировать OAuth</button>
-            <button id="btn-logout" class="ym-btn-danger">Выйти</button>
+          <div id="set-auth-extra" class="hidden">
+            <div class="btn-row">
+              <button id="btn-set-switch" class="ym-btn-ghost">Сменить аккаунт</button>
+              <button id="btn-logout" class="ym-btn-danger">Выйти</button>
+            </div>
+            <div class="btn-row">
+              <button id="btn-copy-token" class="ym-btn-ghost full-w">Экспорт OAuth-токена</button>
+            </div>
           </div>
         </div>
       </div>
 
-      <!-- Audio Quality -->
+      <!-- Audio Quality & Network -->
       <div class="lg s-group" style="border-radius:24px">
         <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
         <div class="lg-body s-inner">
-          <div class="s-title">Звук и качество</div>
+          <div class="s-title">Звук, сеть и трафик</div>
           <label class="s-row">
-            <div><div class="s-lbl">Авто-выбор лучшего качества</div><div class="s-hint">Lossless FLAC / 320 kbps при наличии доступа</div></div>
+            <div><div class="s-lbl">Авто-выбор лучшего качества (Wi-Fi)</div><div class="s-hint">Lossless FLAC / 320 kbps при наличии доступа</div></div>
             <input type="checkbox" id="opt-auto-quality" class="ym-switch" checked />
           </label>
+          <div class="sheet-label" style="margin-top:4px">Качество по Wi-Fi</div>
           <div class="chip-wrap" id="opt-quality-pills">
             <button class="chip on" data-quality="lossless">Lossless FLAC</button>
             <button class="chip" data-quality="nq">Высокое 320k</button>
             <button class="chip" data-quality="lq">Экономия</button>
+          </div>
+          <div class="sheet-label">Качество в мобильной сети</div>
+          <div class="chip-wrap" id="opt-mobile-quality-pills">
+            <button class="chip" data-mquality="lossless">FLAC</button>
+            <button class="chip on" data-mquality="nq">Высокое (рек.)</button>
+            <button class="chip" data-mquality="lq">Экономия трафика</button>
+          </div>
+          <label class="s-row">
+            <div><div class="s-lbl">Скачивать только по Wi-Fi</div><div class="s-hint">Защита мобильного трафика</div></div>
+            <input type="checkbox" id="opt-wifi-dl" class="ym-switch" />
+          </label>
+          <label class="s-row">
+            <div><div class="s-lbl">Нормализация громкости</div><div class="s-hint">Выравнивает тихие треки через LoudnessEnhancer</div></div>
+            <input type="checkbox" id="opt-loudness" class="ym-switch" />
+          </label>
+          <div class="sheet-label" style="margin-top:4px">Плавный переход треков</div>
+          <div class="chip-wrap" id="opt-crossfade-pills">
+            <button class="chip on" data-xfade="0">Выкл</button>
+            <button class="chip" data-xfade="2000">2 сек</button>
+            <button class="chip" data-xfade="4000">4 сек</button>
           </div>
           <label class="s-row">
             <div><div class="s-lbl">Авто-лайк</div><div class="s-hint">Ставить лайк после 75% прослушивания</div></div>
@@ -548,13 +744,47 @@
         </div>
       </div>
 
+      <!-- Performance, MIUI & Device -->
+      <div class="lg s-group" style="border-radius:24px">
+        <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
+        <div class="lg-body s-inner">
+          <div class="s-title">Производительность и устройство</div>
+          <div id="eco-suggest-banner" class="notice-pill hidden" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <span>Обнаружено ≤4 ГБ ОЗУ — Эко-режим ускорит интерфейс и сбережёт заряд.</span>
+            <button id="btn-enable-eco-fast" class="sec-action" style="flex-shrink:0">Включить</button>
+          </div>
+          <label class="s-row">
+            <div><div class="s-lbl">Эко-режим (макс. FPS и батарея)</div><div class="s-hint">Отключает живое преломление и анимации фона — идеально для слабых GPU</div></div>
+            <input type="checkbox" id="opt-eco-mode" class="ym-switch" />
+          </label>
+          <label class="s-row">
+            <div><div class="s-lbl">Виброотклик нажатий</div><div class="s-hint">Учитывает системные настройки MIUI</div></div>
+            <input type="checkbox" id="opt-haptics" class="ym-switch" checked />
+          </label>
+          <label class="s-row">
+            <div><div class="s-lbl">Заблокировать портретный режим</div><div class="s-hint">Не переворачивать плеер при наклоне</div></div>
+            <input type="checkbox" id="opt-lock-portrait" class="ym-switch" checked />
+          </label>
+          <label id="row-sd-card" class="s-row hidden">
+            <div><div class="s-lbl">Офлайн-музыка на SD-карте</div><div class="s-hint">Применяется после перезапуска приложения</div></div>
+            <input type="checkbox" id="opt-sd-card" class="ym-switch" />
+          </label>
+          <div class="btn-row" id="row-battery-opt">
+            <button id="btn-battery-opt" class="ym-btn-ghost full-w">Фоновая работа (MIUI / Батарея)</button>
+          </div>
+        </div>
+      </div>
+
       <!-- Liquid Glass Calibration (Locked to user's exact defaults: 39 / 1.0px / 30%) -->
       <div class="lg s-group" style="border-radius:24px">
         <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
         <div class="lg-body s-inner">
-          <div class="s-title">Liquid Glass</div>
+          <div class="s-title" style="display:flex;justify-content:space-between;align-items:center">
+            <span>Liquid Glass</span>
+            <button id="btn-reset-glass" class="sec-action" style="text-transform:none;letter-spacing:0">Сбросить</button>
+          </div>
           <div class="slider-block">
-            <div class="slider-top"><span>Искажение по краям</span><span id="val-edge">39</span></div>
+            <div class="slider-top"><span>Искажение по краям (Снеллиус)</span><span id="val-edge">39</span></div>
             <input type="range" id="opt-glass-edge" min="0" max="80" step="1" value="39" class="ym-range" />
           </div>
           <div class="slider-block">
@@ -571,17 +801,22 @@
           </div>
           <div class="chip-wrap" id="opt-font-chips" style="margin-top:8px">
             <button class="chip on" data-font="system">Системный</button>
-            <button class="chip" data-font="rounded">Округлый</button>
+            <button class="chip" data-font="condensed">Узкий</button>
+            <button class="chip" data-font="serif">С засечками</button>
             <button class="chip" data-font="mono">Моно</button>
           </div>
         </div>
       </div>
 
-      <!-- 5-Band Equalizer -->
+      <!-- 5-Band Equalizer (Horizontal touch-friendly sliders with live dB values!) -->
       <div class="lg s-group" style="border-radius:24px">
         <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
         <div class="lg-body s-inner">
           <div class="s-title">Эквалайзер</div>
+          <label class="s-row" style="padding-top:0">
+            <div><div class="s-lbl">Включить эквалайзер</div></div>
+            <input type="checkbox" id="opt-eq-enabled" class="ym-switch" checked />
+          </label>
           <div class="chip-wrap" id="opt-eq-presets">
             <button class="chip on" data-eq="flat">Flat</button>
             <button class="chip" data-eq="bass">Bass</button>
@@ -589,12 +824,12 @@
             <button class="chip" data-eq="electronic">Electronic</button>
             <button class="chip" data-eq="club">Club</button>
           </div>
-          <div class="eq-grid">
-            <div class="eq-col"><input type="range" min="-12" max="12" value="0" data-band="0" class="eq-range" /><span>60Hz</span></div>
-            <div class="eq-col"><input type="range" min="-12" max="12" value="0" data-band="1" class="eq-range" /><span>230Hz</span></div>
-            <div class="eq-col"><input type="range" min="-12" max="12" value="0" data-band="2" class="eq-range" /><span>910Hz</span></div>
-            <div class="eq-col"><input type="range" min="-12" max="12" value="0" data-band="3" class="eq-range" /><span>3.6k</span></div>
-            <div class="eq-col"><input type="range" min="-12" max="12" value="0" data-band="4" class="eq-range" /><span>14k</span></div>
+          <div class="eq-horiz-list" id="eq-sliders-wrap">
+            <div class="eq-h-row"><span>60 Гц</span><input type="range" min="-12" max="12" value="0" data-band="0" class="ym-range eq-range" /><em data-band-val="0">0 дБ</em></div>
+            <div class="eq-h-row"><span>230 Гц</span><input type="range" min="-12" max="12" value="0" data-band="1" class="ym-range eq-range" /><em data-band-val="1">0 дБ</em></div>
+            <div class="eq-h-row"><span>910 Гц</span><input type="range" min="-12" max="12" value="0" data-band="2" class="ym-range eq-range" /><em data-band-val="2">0 дБ</em></div>
+            <div class="eq-h-row"><span>3.6 кГц</span><input type="range" min="-12" max="12" value="0" data-band="3" class="ym-range eq-range" /><em data-band-val="3">0 дБ</em></div>
+            <div class="eq-h-row"><span>14 кГц</span><input type="range" min="-12" max="12" value="0" data-band="4" class="ym-range eq-range" /><em data-band-val="4">0 дБ</em></div>
           </div>
         </div>
       </div>
@@ -603,23 +838,35 @@
       <div class="lg s-group" style="border-radius:24px">
         <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
         <div class="lg-body s-inner">
-          <div class="s-title">Загрузки и кэш</div>
+          <div class="s-title" style="display:flex;justify-content:space-between;align-items:center">
+            <span>Загрузки и кэш</span>
+            <button id="btn-cancel-dl" class="sec-action hidden" style="text-transform:none;letter-spacing:0;background:rgba(239,68,68,0.24);color:#fca5a5">Отменить</button>
+          </div>
           <div id="active-dl-box" class="active-dl-box"></div>
-          <button id="btn-clear-cache" class="ym-btn-ghost full-w">Очистить стриминговый кэш</button>
+          <div id="cache-stats-lbl" class="s-hint" style="margin-bottom:10px">Подсчёт кэша…</div>
+          <button id="btn-clear-cache" class="ym-btn-ghost full-w">Очистить кэш треков и обложек</button>
         </div>
       </div>
 
-      <!-- About & Author (Olegu621) -->
+      <!-- About, Diagnostics & Updates -->
       <div class="lg s-group" style="border-radius:24px">
         <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
         <div class="lg-body s-inner">
-          <div class="s-title">О приложении</div>
+          <div class="s-title">О приложении и диагностика</div>
           <div class="about-row">
             <div>
               <div class="s-lbl">Яндекс Музыка</div>
-              <div class="s-hint">Rust Native Engine · v1.0.1</div>
+              <div class="s-hint">Rust Native Engine · v1.0.2</div>
             </div>
             <button id="btn-author-link" class="author-pill">Olegu621 · GitHub</button>
+          </div>
+          <div id="diag-box" class="diag-box">Загрузка диагностики…</div>
+          <div class="btn-row" style="margin-top:10px">
+            <button id="btn-backup-export" class="ym-btn-ghost">Копировать бэкап</button>
+            <button id="btn-backup-import" class="ym-btn-ghost">Восстановить</button>
+          </div>
+          <div class="btn-row" style="margin-top:8px">
+            <button id="btn-releases-link" class="ym-btn-ghost full-w">Проверить обновления (GitHub)</button>
           </div>
         </div>
       </div>
@@ -627,14 +874,17 @@
   </div>
 
   <!-- Manual OAuth Token Modal -->
-  <div id="token-modal" class="modal-backdrop hidden">
+  <div id="token-modal" class="modal-backdrop">
     <div class="lg modal-box" style="border-radius:26px">
       <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
       <div class="lg-body s-inner">
         <h3 style="margin:0 0 8px">Вход по OAuth-токену</h3>
         <p style="margin:0 0 12px;font-size:0.84rem;color:rgba(255,255,255,0.65)">Вставьте OAuth-токен (y0_...) или URL после входа.</p>
-        <input id="token-input" type="password" class="ym-input" placeholder="y0_AgAAAA..." autocomplete="off" />
-        <div class="btn-row">
+        <div class="input-eye-wrap">
+          <input id="token-input" type="password" class="ym-input" style="margin-bottom:0;padding-right:44px" placeholder="y0_AgAAAA..." autocomplete="off" />
+          <button id="btn-token-eye" class="eye-btn" type="button" aria-label="Показать токен">👁</button>
+        </div>
+        <div class="btn-row" style="margin-top:10px">
           <button id="btn-token-cancel" class="ym-btn-ghost">Отмена</button>
           <button id="btn-token-submit" class="ym-btn-primary">Войти</button>
         </div>
@@ -646,12 +896,12 @@
   </div>
 
   <!-- OpenStation Device Code OAuth Modal (ya.ru/device) -->
-  <div id="device-auth-modal" class="modal-backdrop hidden">
+  <div id="device-auth-modal" class="modal-backdrop">
     <div class="lg modal-box" style="border-radius:26px">
       <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
       <div class="lg-body s-inner">
         <h3 style="margin:0 0 8px">Вход по коду Яндекса</h3>
-        <p id="device-auth-hint" style="margin:0 0 12px;font-size:0.84rem;color:rgba(255,255,255,0.65)">Скопируйте код и введите его на ya.ru/device.</p>
+        <p id="device-auth-hint" style="margin:0 0 12px;font-size:0.84rem;color:rgba(255,255,255,0.65)">Скопируйте код и введите его на ya.ru/device — работает с автозаполнением Chrome и Passkey.</p>
         <div id="device-auth-code" style="display:none;text-align:center;font-family:ui-monospace,monospace;font-size:1.75rem;font-weight:800;letter-spacing:0.14em;padding:12px 14px;margin-bottom:10px;border-radius:14px;background:rgba(255,255,255,0.10);color:#fed42b;user-select:text"></div>
         <p id="device-auth-status" style="margin:0 0 12px;font-size:0.82rem;color:rgba(255,255,255,0.72)">Получаем код у Яндекса…</p>
         <div id="device-auth-actions" class="btn-row hidden">
@@ -661,6 +911,22 @@
         <div class="btn-row">
           <button id="btn-device-cancel" class="ym-btn-ghost">Отмена</button>
           <button id="btn-device-retry" class="ym-btn-primary hidden">Новый код</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Generic Confirm / Prompt Modal (Logout, Delete All, Create/Rename Playlist, OAuth Warning) -->
+  <div id="dialog-modal" class="modal-backdrop">
+    <div class="lg modal-box" style="border-radius:26px">
+      <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
+      <div class="lg-body s-inner">
+        <h3 id="dialog-title" style="margin:0 0 8px">Подтверждение</h3>
+        <p id="dialog-msg" style="margin:0 0 12px;font-size:0.84rem;color:rgba(255,255,255,0.68);line-height:1.45"></p>
+        <input id="dialog-input" type="text" class="ym-input hidden" autocomplete="off" />
+        <div class="btn-row">
+          <button id="btn-dialog-cancel" class="ym-btn-ghost">Отмена</button>
+          <button id="btn-dialog-ok" class="ym-btn-primary">ОК</button>
         </div>
       </div>
     </div>

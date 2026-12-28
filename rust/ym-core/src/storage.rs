@@ -1,7 +1,25 @@
-use crate::models::{AccountInfo, AppSettings, OfflineTrack};
+use crate::models::{AccountInfo, AppSettings, CacheStats, LyricsResponse, OfflineTrack, PlaybackSnapshot, Track};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 use tokio::sync::RwLock;
+
+pub fn cover_cache_filename(size: &str, uri: &str) -> String {
+    let clean_uri = uri.trim_start_matches('/');
+    let mut h: u64 = 14695981039346656037;
+    for &b in clean_uri.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    format!("{}_{:x}.jpg", size, h)
+}
+
+pub fn sanitize_id_filename(id: &str) -> String {
+    id.chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct AuthStore {
@@ -49,22 +67,34 @@ pub struct AppStorage {
     pub data_dir: PathBuf,
     pub music_dir: PathBuf,
     pub cover_cache_dir: PathBuf,
+    pub offline_covers_dir: PathBuf,
     pub stream_cache_dir: PathBuf,
+    pub lyrics_cache_dir: PathBuf,
     token: RwLock<Option<String>>,
     cached_account: RwLock<AccountInfo>,
     settings: RwLock<AppSettings>,
     offline_tracks: RwLock<Vec<OfflineTrack>>,
     search_history: RwLock<Vec<String>>,
+    listening_history: RwLock<Vec<Track>>,
+    playback_state: RwLock<Option<PlaybackSnapshot>>,
 }
 
 impl AppStorage {
     pub fn new(data_dir: PathBuf, music_dir: PathBuf) -> Self {
         let cover_cache_dir = data_dir.join("cache_covers");
+        let offline_covers_dir = data_dir.join("offline_covers");
         let stream_cache_dir = data_dir.join("cache_streams");
+        let lyrics_cache_dir = data_dir.join("cache_lyrics");
         let _ = std::fs::create_dir_all(&data_dir);
         let _ = std::fs::create_dir_all(&music_dir);
         let _ = std::fs::create_dir_all(&cover_cache_dir);
+        let _ = std::fs::create_dir_all(&offline_covers_dir);
         let _ = std::fs::create_dir_all(&stream_cache_dir);
+        let _ = std::fs::create_dir_all(&lyrics_cache_dir);
+
+        // Clean leftover partial/temp files from interrupted downloads or kills
+        cleanup_temp_files(&stream_cache_dir);
+        cleanup_temp_files(&music_dir);
 
         let auth_store = Self::read_json::<AuthStore>(&data_dir.join("auth.json"))
             .unwrap_or_default();
@@ -88,17 +118,25 @@ impl AppStorage {
         let search_history =
             Self::read_json::<Vec<String>>(&data_dir.join("search_history.json"))
                 .unwrap_or_default();
+        let listening_history =
+            Self::read_json::<Vec<Track>>(&data_dir.join("history.json")).unwrap_or_default();
+        let playback_state =
+            Self::read_json::<PlaybackSnapshot>(&data_dir.join("playback_state.json"));
 
         Self {
             data_dir,
             music_dir,
             cover_cache_dir,
+            offline_covers_dir,
             stream_cache_dir,
+            lyrics_cache_dir,
             token: RwLock::new(token),
             cached_account: RwLock::new(cached_account),
             settings: RwLock::new(settings),
             offline_tracks: RwLock::new(offline_tracks),
             search_history: RwLock::new(search_history),
+            listening_history: RwLock::new(listening_history),
+            playback_state: RwLock::new(playback_state),
         }
     }
 
@@ -205,6 +243,16 @@ impl AppStorage {
         }
     }
 
+    pub async fn delete_all_offline_tracks(&self) -> usize {
+        let mut list = self.offline_tracks.write().await;
+        let count = list.len();
+        for item in list.drain(..) {
+            let _ = std::fs::remove_file(&item.file_path);
+        }
+        Self::write_json(&self.data_dir.join("offline_tracks.json"), &*list);
+        count
+    }
+
     pub async fn get_search_history(&self) -> Vec<String> {
         self.search_history.read().await.clone()
     }
@@ -217,8 +265,58 @@ impl AppStorage {
         let mut hist = self.search_history.write().await;
         hist.retain(|x| !x.eq_ignore_ascii_case(q));
         hist.insert(0, q.to_string());
-        hist.truncate(12);
+        hist.truncate(16);
         Self::write_json(&self.data_dir.join("search_history.json"), &*hist);
+    }
+
+    pub async fn remove_search_history_item(&self, query: &str) {
+        let q = query.trim();
+        let mut hist = self.search_history.write().await;
+        hist.retain(|x| !x.eq_ignore_ascii_case(q));
+        Self::write_json(&self.data_dir.join("search_history.json"), &*hist);
+    }
+
+    pub async fn clear_search_history(&self) {
+        let mut hist = self.search_history.write().await;
+        hist.clear();
+        Self::write_json(&self.data_dir.join("search_history.json"), &*hist);
+    }
+
+    pub async fn get_history(&self) -> Vec<Track> {
+        self.listening_history.read().await.clone()
+    }
+
+    pub async fn push_history(&self, track: Track) {
+        if track.id.is_empty() {
+            return;
+        }
+        let mut hist = self.listening_history.write().await;
+        hist.retain(|x| x.id != track.id);
+        hist.insert(0, track);
+        hist.truncate(100);
+        Self::write_json(&self.data_dir.join("history.json"), &*hist);
+    }
+
+    pub async fn clear_history(&self) {
+        let mut hist = self.listening_history.write().await;
+        hist.clear();
+        Self::write_json(&self.data_dir.join("history.json"), &*hist);
+    }
+
+    pub async fn get_playback_state(&self) -> Option<PlaybackSnapshot> {
+        self.playback_state.read().await.clone()
+    }
+
+    pub async fn save_playback_state(&self, mut snap: PlaybackSnapshot) {
+        if snap.queue.len() > 100 {
+            let idx = (snap.queue_index.max(0) as usize).min(snap.queue.len() - 1);
+            let end = (idx + 75).min(snap.queue.len()).max(100);
+            let start = end.saturating_sub(100);
+            snap.queue = snap.queue[start..end].to_vec();
+            snap.queue_index = (idx.saturating_sub(start)) as i32;
+        }
+        *self.playback_state.write().await = Some(snap.clone());
+        Self::write_json(&self.data_dir.join("playback_state.json"), &snap);
     }
 
     pub async fn clear_stream_cache(&self) -> u64 {
@@ -233,4 +331,140 @@ impl AppStorage {
         }
         freed
     }
+
+    pub async fn clear_cover_cache(&self) -> u64 {
+        let mut freed = 0u64;
+        if let Ok(entries) = std::fs::read_dir(&self.cover_cache_dir) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    freed += meta.len();
+                }
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        freed
+    }
+
+    pub async fn cache_stats(&self) -> CacheStats {
+        let (stream_bytes, stream_count) = dir_size_count(&self.stream_cache_dir);
+        let (cover_bytes, cover_count) = dir_size_count(&self.cover_cache_dir);
+        let offline = self.offline_tracks.read().await;
+        let offline_bytes: u64 = offline.iter().map(|t| t.size_bytes).sum();
+        let offline_count = offline.len();
+        CacheStats {
+            stream_bytes,
+            stream_count,
+            cover_bytes,
+            cover_count,
+            offline_bytes,
+            offline_count,
+        }
+    }
+
+    pub fn scan_existing_stream_cache(&self) -> Vec<(String, PathBuf, String, u64)> {
+        let mut items = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&self.stream_cache_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(ext) = path.extension().and_then(|e| e.to_str()).map(String::from) else {
+                    continue;
+                };
+                if !matches!(ext.as_str(), "mp3" | "flac" | "m4a" | "aac") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(String::from) else {
+                    continue;
+                };
+                let mtime = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                items.push((stem, path, ext, mtime));
+            }
+        }
+        items.sort_by_key(|x| x.3);
+        items
+    }
+
+    pub async fn get_cached_lyrics(&self, track_id: &str) -> Option<LyricsResponse> {
+        let safe = sanitize_id_filename(track_id);
+        if safe.is_empty() {
+            return None;
+        }
+        let path = self.lyrics_cache_dir.join(format!("{}.json", safe));
+        let text = tokio::fs::read_to_string(path).await.ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub async fn save_cached_lyrics(&self, track_id: &str, lyrics: &LyricsResponse) {
+        let safe = sanitize_id_filename(track_id);
+        if safe.is_empty() {
+            return;
+        }
+        if let Ok(json) = serde_json::to_string(lyrics) {
+            let path = self.lyrics_cache_dir.join(format!("{}.json", safe));
+            let _ = tokio::fs::write(path, json).await;
+        }
+    }
+
+    pub async fn save_offline_cover(&self, cover_uri: &str, size: &str, bytes: &[u8]) {
+        let clean = cover_uri.trim_start_matches("https://").trim_start_matches("http://");
+        let name = cover_cache_filename(size, clean);
+        let path = self.offline_covers_dir.join(name);
+        let _ = tokio::fs::write(path, bytes).await;
+    }
+
+    pub async fn read_any_cached_cover(&self, cover_uri: &str, preferred_size: &str) -> Option<Vec<u8>> {
+        let clean = cover_uri
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_start_matches('/');
+        let sizes = [preferred_size, "600x600", "400x400", "200x200", "100x100"];
+        for sz in sizes {
+            let name = cover_cache_filename(sz, clean);
+            if let Ok(b) = tokio::fs::read(self.offline_covers_dir.join(&name)).await {
+                return Some(b);
+            }
+            if let Ok(b) = tokio::fs::read(self.cover_cache_dir.join(&name)).await {
+                return Some(b);
+            }
+        }
+        None
+    }
+}
+
+fn cleanup_temp_files(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".tmp") || name.ends_with(".part") {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+fn dir_size_count(dir: &Path) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut count = 0usize;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    bytes += meta.len();
+                    count += 1;
+                }
+            }
+        }
+    }
+    (bytes, count)
 }

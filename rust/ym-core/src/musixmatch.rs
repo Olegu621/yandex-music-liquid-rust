@@ -3,9 +3,72 @@ use crate::models::{LyricLine, LyricsResponse};
 use crate::yandex_api::parse_lrc;
 use reqwest::Client;
 use serde_json::Value;
+use std::time::Duration;
 
 const MUSIXMATCH_BASE: &str = "https://apic.musixmatch.com/ws/1.1/";
 const DEFAULT_MXM_TOKEN: &str = "250721b994519ea801e6582aeb61c797d5cecb501ed93b6c22e42d";
+
+/// Fetches synchronized LRC or plain lyrics from the open LRCLIB database (fast, free, zero key).
+pub async fn fetch_lrclib_lyrics(
+    http: &Client,
+    track_name: &str,
+    artist_name: &str,
+    duration_sec: Option<u64>,
+) -> Option<LyricsResponse> {
+    let t = track_name.trim();
+    let a = artist_name.trim();
+    if t.is_empty() || a.is_empty() {
+        return None;
+    }
+    let mut url = format!(
+        "https://lrclib.net/api/get?track_name={}&artist_name={}",
+        urlencoding::encode(t),
+        urlencoding::encode(a),
+    );
+    if let Some(dur) = duration_sec.filter(|&d| d > 0) {
+        url.push_str(&format!("&duration={}", dur));
+    }
+    let resp = http
+        .get(&url)
+        .timeout(Duration::from_secs(6))
+        .header("User-Agent", "YandexMusicLiquidRust/1.0.2 (https://github.com/Olegu621)")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    if let Some(synced) = val.get("syncedLyrics").and_then(|v| v.as_str()) {
+        let lines = parse_lrc(synced);
+        if !lines.is_empty() {
+            return Some(LyricsResponse {
+                synced: true,
+                source: "LRCLIB Sync".to_string(),
+                lines,
+                plain: val
+                    .get("plainLyrics")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .or_else(|| Some(synced.to_string())),
+            });
+        }
+    }
+    if let Some(plain) = val
+        .get("plainLyrics")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(LyricsResponse {
+            synced: false,
+            source: "LRCLIB".to_string(),
+            lines: Vec::new(),
+            plain: Some(plain.to_string()),
+        });
+    }
+    None
+}
 
 /// Fetches synchronized lyrics from Musixmatch.
 pub async fn fetch_musixmatch_lyrics(
@@ -88,18 +151,10 @@ pub async fn fetch_musixmatch_lyrics(
             .trim()
             .to_string();
         if !cleaned.is_empty() {
-            let lines = cleaned
-                .lines()
-                .enumerate()
-                .map(|(i, l)| LyricLine {
-                    time_ms: (i as u64) * 3500,
-                    text: l.to_string(),
-                })
-                .collect();
             return Some(LyricsResponse {
                 synced: false,
                 source: "Musixmatch".to_string(),
-                lines,
+                lines: Vec::new(),
                 plain: Some(cleaned),
             });
         }
