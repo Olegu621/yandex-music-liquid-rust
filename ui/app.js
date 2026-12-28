@@ -28,7 +28,7 @@
     likedIds: new Set(),
     offlineTracks: [],
     searchHistory: [],
-    home: { chartTracks: [], newReleases: [], personalPlaylists: [], vibeTracks: [], vibeBatchId: null },
+    home: { chartTracks: [], newReleases: [], personalPlaylists: [], vibeTracks: [], vibeSessionId: null, vibeBatchId: null },
     collection: { likedTracks: [], playlists: [], offlineTracks: [] },
     search: { query: "", filter: "all", results: null },
     detail: { open: false, tracks: [] },
@@ -39,6 +39,7 @@
     currentTrack: null,
     isPlaying: false,
     isVibeMode: false,
+    vibeSessionId: null,
     vibeBatchId: null,
     positionMs: 0,
     durationMs: 0,
@@ -184,12 +185,51 @@
   // =========================================================================
   // Audio Engine (Native Android AudioPlaybackService OR HTML5 Audio fallback)
   // =========================================================================
+  async function copyTextSafe(text) {
+    if (!text) return false;
+    if (isAndroidNative() && window.AndroidBridge.copyToClipboard) {
+      try {
+        window.AndroidBridge.copyToClipboard(String(text));
+        return true;
+      } catch {}
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(String(text));
+        return true;
+      } catch {}
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = String(text);
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  function openExternalSafe(url) {
+    if (!url || !url.startsWith("https://")) return;
+    if (isAndroidNative() && window.AndroidBridge.openExternalUrl) {
+      window.AndroidBridge.openExternalUrl(url);
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  }
+
   async function playQueue(tracks, index = 0, options = {}) {
     if (!tracks || !tracks.length) return;
     state.queue = tracks.slice();
     state.queueIndex = Math.max(0, Math.min(index, tracks.length - 1));
     state.isVibeMode = !!options.vibe;
     state.sourceTitle = options.source || (options.vibe ? "Моя волна" : "Очередь");
+    if (options.sessionId !== undefined) state.vibeSessionId = options.sessionId;
     if (options.batchId !== undefined) state.vibeBatchId = options.batchId;
     await playCurrentIndex();
   }
@@ -256,6 +296,7 @@
       api("/api/vibe/feedback", {
         method: "POST",
         body: JSON.stringify({
+          sessionId: state.vibeSessionId,
           batchId: state.vibeBatchId,
           feedbackType: "trackStarted",
           trackId: track.id,
@@ -266,9 +307,17 @@
   }
 
   async function refillVibeQueue() {
-    const lastId = state.currentTrack?.id || "";
-    const res = await api(`/api/vibe?last=${encodeURIComponent(lastId)}`);
+    const recentIds = state.queue
+      .slice(Math.max(0, state.queueIndex - 5), state.queueIndex + 1)
+      .map((t) => t.id)
+      .filter(Boolean)
+      .join(",");
+    const qs = new URLSearchParams();
+    if (recentIds) qs.set("last", recentIds);
+    if (state.vibeSessionId) qs.set("sessionId", state.vibeSessionId);
+    const res = await api(`/api/vibe?${qs.toString()}`);
     if (res.ok && res.data?.tracks?.length) {
+      state.vibeSessionId = res.data.sessionId || state.vibeSessionId;
       state.vibeBatchId = res.data.batchId || state.vibeBatchId;
       const seen = new Set(state.queue.map((t) => t.id));
       const fresh = res.data.tracks.filter((t) => !seen.has(t.id));
@@ -326,6 +375,7 @@
       api("/api/vibe/feedback", {
         method: "POST",
         body: JSON.stringify({
+          sessionId: state.vibeSessionId,
           batchId: state.vibeBatchId,
           feedbackType: autoEnded ? "trackFinished" : "skip",
           trackId: state.currentTrack.id,
@@ -362,8 +412,17 @@
     const mood = state.settings.vibeMood || "all";
     const div = state.settings.vibeDiversity || "default";
     const res = await api(`/api/vibe?mood=${encodeURIComponent(mood)}&diversity=${encodeURIComponent(div)}`);
+    if (res.ok && res.data?.promoBan) {
+      showToast("Моя волна ограничена для аккаунта — слушайте из поиска или коллекции");
+      return;
+    }
     if (res.ok && res.data?.tracks?.length) {
-      playQueue(res.data.tracks, 0, { vibe: true, source: "Моя волна", batchId: res.data.batchId });
+      playQueue(res.data.tracks, 0, {
+        vibe: true,
+        source: "Моя волна",
+        sessionId: res.data.sessionId || null,
+        batchId: res.data.batchId || null,
+      });
     } else if (state.home.chartTracks.length) {
       playQueue(state.home.chartTracks, 0, { vibe: true, source: "Моя волна" });
     }
@@ -399,15 +458,20 @@
     if (res.ok && res.data?.ok) {
       showToast("Вы вошли в Яндекс Музыку");
       await bootstrap();
+      if (state.tab === "collection") await loadCollection();
     } else {
       showToast(res.data?.error || "Ошибка авторизации");
     }
+  };
+  window.__openDeviceAuth = function () {
+    openDeviceAuthModal();
   };
   window.__onInsets = function (topPx, bottomPx) {
     document.documentElement.style.setProperty("--safe-top", `${topPx}px`);
     document.documentElement.style.setProperty("--safe-bottom", `${bottomPx}px`);
   };
   window.__onBackPressed = function () {
+    if (!$("device-auth-modal").classList.contains("hidden")) { closeDeviceAuthModal(); return true; }
     if (!$("token-modal").classList.contains("hidden")) { $("token-modal").classList.add("hidden"); return true; }
     if ($("tune-sheet").classList.contains("open")) { $("tune-sheet").classList.remove("open"); return true; }
     if ($("player-menu-sheet").classList.contains("open")) { $("player-menu-sheet").classList.remove("open"); return true; }
@@ -972,12 +1036,203 @@
     if (tab === "collection") loadCollection();
   }
 
+  // =========================================================================
+  // OpenStation Device Code OAuth (ya.ru/device) — Serial Polling Flow
+  // =========================================================================
+  function createDeviceLogin(render) {
+    let generation = 0;
+    let timer = null;
+    let controller = null;
+
+    const stop = () => {
+      generation++;
+      clearTimeout(timer);
+      timer = null;
+      if (controller) {
+        try { controller.abort(); } catch {}
+        controller = null;
+      }
+    };
+
+    const cancel = () => {
+      stop();
+      render("idle");
+    };
+
+    async function post(action, body) {
+      const current = (controller = new AbortController());
+      const timeout = setTimeout(() => current.abort(), 20000);
+      try {
+        const res = await fetch(`/api/auth/device/${action}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: current.signal,
+        });
+        const text = await res.text();
+        let data = {};
+        try { data = JSON.parse(text); } catch {}
+        if (!res.ok) {
+          const err = new Error(data.error || `HTTP ${res.status}`);
+          err.status = res.status;
+          err.reason = data.reason || "";
+          throw err;
+        }
+        return data;
+      } finally {
+        clearTimeout(timeout);
+        if (current === controller) controller = null;
+      }
+    }
+
+    async function start() {
+      stop();
+      const id = generation;
+      const active = () => id === generation;
+      const finish = (phase, data) => {
+        if (active()) {
+          stop();
+          render(phase, data);
+        }
+      };
+
+      render("starting");
+      try {
+        const response = await post("start", {});
+        if (!active()) return;
+        const code = String(response.user_code || "").trim();
+        const device = String(response.device_code || "");
+        if (!code || !device) {
+          throw new Error(response.error || "Яндекс не прислал код. Повторите попытку.");
+        }
+        const until = Date.now() + Math.max(1, Number(response.expires_in) || 300) * 1000;
+        let interval = Math.max(3, Number(response.interval) || 5) * 1000;
+        let failures = 0;
+        let verifyUrl = "https://ya.ru/device";
+        try {
+          const u = new URL(response.verification_url || verifyUrl);
+          if (["https://ya.ru", "https://yandex.ru", "https://oauth.yandex.ru", "https://passport.yandex.ru"].includes(u.origin)) {
+            verifyUrl = u.href;
+          }
+        } catch {}
+
+        render("waiting", { code, url: verifyUrl });
+
+        const scheduleNext = () => {
+          if (active()) {
+            timer = setTimeout(poll, Math.max(0, Math.min(interval, until - Date.now())));
+          }
+        };
+
+        async function poll() {
+          if (!active()) return;
+          if (Date.now() >= until) {
+            return finish("error", new Error("Срок действия кода истёк. Запросите новый."));
+          }
+          try {
+            const result = await post("poll", { device_code: device });
+            if (!active()) return;
+            if (result.status === "authorized") return finish("authorized", result);
+            if (result.status !== "pending") {
+              return finish("error", new Error(result.error || "Яндекс не подтвердил вход."));
+            }
+            if (result.error === "slow_down") interval = Math.min(20000, interval + 5000);
+            if (failures) render("restored");
+            failures = 0;
+          } catch (error) {
+            if (!active()) return;
+            if (
+              (error.status && error.status < 500 && error.status !== 429) ||
+              ++failures > 3
+            ) {
+              return finish("error", error);
+            }
+            render("reconnecting");
+            if (error.status === 429) interval = Math.min(20000, interval + 5000);
+          }
+          scheduleNext();
+        }
+
+        scheduleNext();
+      } catch (error) {
+        finish("error", error);
+      }
+    }
+
+    return { start, cancel };
+  }
+
+  let currentDeviceCode = "";
+  let currentDeviceUrl = "https://ya.ru/device";
+
+  function formatDeviceCode(raw) {
+    const c = String(raw || "").trim();
+    return c.length === 8 ? `${c.slice(0, 4)} ${c.slice(4)}` : c;
+  }
+
+  const deviceLogin = createDeviceLogin(async (phase, data) => {
+    const codeEl = $("device-auth-code");
+    const statusEl = $("device-auth-status");
+    const actionsEl = $("device-auth-actions");
+    const retryBtn = $("btn-device-retry");
+
+    if (phase === "reconnecting" || phase === "restored") {
+      statusEl.textContent = phase === "reconnecting"
+        ? "Связь прервалась. Пробуем ещё раз…"
+        : "Ожидаем подтверждения в Яндексе…";
+      return;
+    }
+    if (phase === "starting") {
+      currentDeviceCode = "";
+      codeEl.style.display = "none";
+      actionsEl.classList.add("hidden");
+      retryBtn.classList.add("hidden");
+      statusEl.textContent = "Получаем код у Яндекса…";
+      return;
+    }
+    if (phase === "waiting") {
+      currentDeviceCode = data.code;
+      currentDeviceUrl = data.url || "https://ya.ru/device";
+      codeEl.textContent = formatDeviceCode(data.code);
+      codeEl.style.display = "block";
+      actionsEl.classList.remove("hidden");
+      retryBtn.classList.add("hidden");
+      statusEl.textContent = "Ожидаем подтверждения в Яндексе…";
+      return;
+    }
+    if (phase === "error") {
+      retryBtn.classList.remove("hidden");
+      const isNet = data?.reason === "network" || (!data?.reason && (!data?.status || data.status >= 500));
+      statusEl.textContent = isNet
+        ? "Нет связи с Яндексом. Проверьте подключение к интернету."
+        : (data?.message || "Не удалось подтвердить вход.");
+      return;
+    }
+    if (phase === "authorized") {
+      statusEl.textContent = "Вход подтверждён!";
+      $("device-auth-modal").classList.add("hidden");
+      showToast("Вы вошли в Яндекс Музыку");
+      await bootstrap();
+      if (state.tab === "collection") await loadCollection();
+    }
+  });
+
+  function openDeviceAuthModal() {
+    $("token-modal").classList.add("hidden");
+    $("device-auth-modal").classList.remove("hidden");
+    deviceLogin.start();
+  }
+
+  function closeDeviceAuthModal() {
+    deviceLogin.cancel();
+    $("device-auth-modal").classList.add("hidden");
+  }
+
   function startOAuthLogin() {
     if (isAndroidNative() && window.AndroidBridge.openOAuthLogin) {
       window.AndroidBridge.openOAuthLogin();
     } else {
-      $("token-modal").classList.remove("hidden");
-      $("token-input").focus();
+      openDeviceAuthModal();
     }
   }
 
@@ -1175,15 +1430,18 @@
     $("btn-set-token").addEventListener("click", () => $("token-modal").classList.remove("hidden"));
     $("btn-copy-token").addEventListener("click", async () => {
       const res = await api("/api/auth/export");
-      if (res.data?.token && navigator.clipboard) {
-        await navigator.clipboard.writeText(res.data.token).catch(() => {});
+      if (res.data?.token && (await copyTextSafe(res.data.token))) {
         showToast("OAuth-токен скопирован");
       }
     });
     $("btn-logout").addEventListener("click", async () => {
       await api("/api/auth/logout", { method: "POST" });
+      if (isAndroidNative() && window.AndroidBridge.clearOAuthCookies) {
+        window.AndroidBridge.clearOAuthCookies();
+      }
       showToast("Вы вышли из аккаунта");
       await bootstrap();
+      if (state.tab === "collection") await loadCollection();
     });
 
     $("opt-auto-quality").addEventListener("change", (e) => saveSettings({ autoBestQuality: e.target.checked }));
@@ -1222,6 +1480,7 @@
     });
 
     $("btn-token-cancel").addEventListener("click", () => $("token-modal").classList.add("hidden"));
+    $("btn-token-device").addEventListener("click", openDeviceAuthModal);
     $("btn-token-submit").addEventListener("click", async () => {
       const tok = $("token-input").value.trim();
       if (!tok) return;
@@ -1229,6 +1488,18 @@
       $("token-input").value = "";
       await window.__onOAuthComplete(tok);
     });
+
+    $("btn-device-copy").addEventListener("click", async () => {
+      if (!currentDeviceCode) return;
+      const ok = await copyTextSafe(currentDeviceCode);
+      showToast(ok ? "Код скопирован" : "Выделите код вручную");
+    });
+    $("btn-device-open").addEventListener("click", async () => {
+      if (currentDeviceCode) await copyTextSafe(currentDeviceCode);
+      openExternalSafe(currentDeviceUrl);
+    });
+    $("btn-device-cancel").addEventListener("click", closeDeviceAuthModal);
+    $("btn-device-retry").addEventListener("click", () => deviceLogin.start());
   }
 
   bindEvents();

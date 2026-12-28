@@ -3,29 +3,71 @@ package ru.olegu621.yandexmusic
 import android.annotation.SuppressLint
 import android.app.Dialog
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.util.Locale
 
 class OAuthLoginDialog(
     context: Context,
-    private val onTokenCaptured: (String) -> Unit
+    private val onTokenCaptured: (String) -> Unit,
+    private val onSwitchToDeviceCode: (() -> Unit)? = null
 ) : Dialog(context, android.R.style.Theme_DeviceDefault_NoActionBar) {
 
     companion object {
-        private const val OAUTH_URL =
-            "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d"
+        // Exact Yandex Music Desktop / YandexMusicMod-XLam & OpenStation OAuth credentials
+        const val OAUTH_CLIENT_ID = "97fe03033fa34407ac9bcf91d5afed5b"
+        const val OAUTH_REDIRECT_PREFIX = "music-application://desktop/oauth"
+        const val OAUTH_AUTHORIZE_URL =
+            "https://oauth.yandex.ru/authorize?response_type=token&display=popup" +
+                "&scope=music%3Acontent&scope=music%3Aread&scope=music%3Awrite" +
+                "&client_id=$OAUTH_CLIENT_ID" +
+                "&redirect_uri=music-application%3A%2F%2Fdesktop%2Foauth" +
+                "&origin=music_desktop&language=ru"
+
+        private const val CHROME_MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+        fun normalizeOAuthToken(raw: String?): String {
+            var s = (raw ?: "").trim().trim('"', '\'')
+            if (s.isEmpty()) return ""
+            if (s.contains("access_token=")) {
+                val fragOrQuery = s.substringAfter("access_token=")
+                val rawTok = fragOrQuery.substringBefore("&").substringBefore("#").trim()
+                s = Uri.decode(rawTok).trim()
+            }
+            val low = s.lowercase(Locale.US)
+            if (low.startsWith("oauth ")) {
+                s = s.substring(6).trim()
+            } else if (low.startsWith("bearer ")) {
+                s = s.substring(7).trim()
+            }
+            return s.trim('"', '\'').trim()
+        }
+
+        fun clearYandexCookies() {
+            try {
+                val cm = CookieManager.getInstance()
+                cm.removeAllCookies(null)
+                cm.flush()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private var captured = false
+    private var webView: WebView? = null
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -42,7 +84,7 @@ class OAuthLoginDialog(
 
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(36, 48, 24, 24)
+            setPadding(32, 48, 20, 20)
             setBackgroundColor(Color.parseColor("#11131A"))
         }
 
@@ -53,6 +95,21 @@ class OAuthLoginDialog(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
+        header.addView(title)
+
+        if (onSwitchToDeviceCode != null) {
+            val codeBtn = Button(context).apply {
+                text = "Код"
+                setTextColor(Color.parseColor("#FED42B"))
+                setBackgroundColor(Color.TRANSPARENT)
+                setOnClickListener {
+                    dismiss()
+                    onSwitchToDeviceCode.invoke()
+                }
+            }
+            header.addView(codeBtn)
+        }
+
         val closeBtn = Button(context).apply {
             text = "Закрыть"
             setTextColor(Color.WHITE)
@@ -60,32 +117,51 @@ class OAuthLoginDialog(
             setOnClickListener { dismiss() }
         }
 
-        header.addView(title)
         header.addView(closeBtn)
         root.addView(header)
 
-        val webView = WebView(context).apply {
+        val wv = WebView(context).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f
             )
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                userAgentString = CHROME_MOBILE_UA
+            }
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.setAcceptThirdPartyCookies(this, true)
 
+            webChromeClient = WebChromeClient()
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
                     request: WebResourceRequest?
                 ): Boolean {
                     val url = request?.url?.toString() ?: return false
-                    return checkForToken(url)
+                    if (checkForToken(url)) return true
+                    return url.lowercase(Locale.US).startsWith(OAUTH_REDIRECT_PREFIX)
                 }
 
-                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                @Deprecated("Deprecated in Java")
+                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                    if (url != null && checkForToken(url)) return true
+                    return url?.lowercase(Locale.US)?.startsWith(OAUTH_REDIRECT_PREFIX) == true
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
+                    url?.let { checkForToken(it) }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
                     url?.let { checkForToken(it) }
                 }
 
@@ -94,31 +170,41 @@ class OAuthLoginDialog(
                     url?.let { checkForToken(it) }
                 }
             }
-            loadUrl(OAUTH_URL)
+            loadUrl(OAUTH_AUTHORIZE_URL)
         }
 
-        root.addView(webView)
+        webView = wv
+        root.addView(wv)
         setContentView(root)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        try {
+            webView?.let { wv ->
+                wv.stopLoading()
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.destroy()
+            }
+        } catch (_: Throwable) {
+        }
+        webView = null
     }
 
     private fun checkForToken(url: String): Boolean {
         if (captured) return true
-        val token = extractAccessToken(url)
-        if (!token.isNullOrBlank()) {
+        if (!url.contains("access_token=")) return false
+        val token = normalizeOAuthToken(url)
+        if (token.length > 10) {
             captured = true
+            try {
+                CookieManager.getInstance().flush()
+            } catch (_: Throwable) {
+            }
             onTokenCaptured(token)
             dismiss()
             return true
         }
         return false
-    }
-
-    private fun extractAccessToken(url: String): String? {
-        val idx = url.indexOf("access_token=")
-        if (idx == -1) return null
-        val rest = url.substring(idx + "access_token=".length)
-        val end = rest.indexOfAny(charArrayOf('&', '#', ' '))
-        val raw = if (end == -1) rest else rest.substring(0, end)
-        return Uri.decode(raw).takeIf { it.length > 10 }
     }
 }

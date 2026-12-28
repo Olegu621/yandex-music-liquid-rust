@@ -90,11 +90,10 @@ pub extern "system" fn Java_ru_olegu621_yandexmusic_RustBridge_nativeSetOAuthTok
         Err(_) => return JNI_FALSE,
     };
     let state = engine.state.clone();
-    let acc = engine.runtime.block_on(async move {
-        state.storage.set_token(Some(tok_str)).await;
-        state.refresh_account_and_likes().await
-    });
-    if acc.authenticated {
+    let ok = engine
+        .runtime
+        .block_on(async move { state.authenticate_with_token(&tok_str).await.is_ok() });
+    if ok {
         JNI_TRUE
     } else {
         JNI_FALSE

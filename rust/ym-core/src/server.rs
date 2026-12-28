@@ -6,9 +6,12 @@ use crate::models::{
 };
 use crate::musixmatch::fetch_musixmatch_lyrics;
 use crate::palette::{extract_palette_from_bytes, PaletteCache};
-use crate::storage::AppStorage;
+use crate::storage::{normalize_oauth_token, AppStorage};
 use crate::ui_assets;
-use crate::yandex_api::YandexMusicClient;
+use crate::yandex_api::{
+    DevicePollResult, YandexMusicClient, OAUTH_AUTHORIZE_URL, OAUTH_DESKTOP_CLIENT_ID,
+    OAUTH_REDIRECT_PREFIX,
+};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
@@ -46,30 +49,105 @@ pub struct AppState {
 impl AppState {
     pub fn new(data_dir: PathBuf, music_dir: PathBuf) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(128);
+        let storage = Arc::new(AppStorage::new(data_dir, music_dir));
+        let initial_acc = storage
+            .get_cached_account_blocking();
         Arc::new(Self {
             api: Arc::new(YandexMusicClient::new()),
-            storage: Arc::new(AppStorage::new(data_dir, music_dir)),
+            storage,
             palettes: Arc::new(PaletteCache::new()),
             events_tx,
             liked_ids: RwLock::new(HashSet::new()),
-            cached_account: RwLock::new(AccountInfo::default()),
+            cached_account: RwLock::new(initial_acc),
             stream_cache: RwLock::new(HashMap::new()),
             stream_locks: Mutex::new(HashMap::new()),
         })
     }
 
-    pub async fn refresh_account_and_likes(&self) -> AccountInfo {
-        let token = self.storage.get_token().await;
-        let acc = self.api.account_info(token.as_deref()).await;
-        *self.cached_account.write().await = acc.clone();
-        if let (Some(tok), Some(uid)) = (token.as_deref(), acc.uid) {
-            if let Ok(ids) = self.api.get_user_liked_track_ids(tok, uid).await {
-                *self.liked_ids.write().await = ids.into_iter().collect();
-            }
-        } else {
-            self.liked_ids.write().await.clear();
+    pub async fn invalidate_stream_cache(&self) {
+        self.stream_cache.write().await.clear();
+        let _ = self.storage.clear_stream_cache().await;
+    }
+
+    pub async fn authenticate_with_token(
+        &self,
+        raw_token: &str,
+    ) -> Result<AccountInfo, (StatusCode, String)> {
+        let clean = normalize_oauth_token(raw_token);
+        if clean.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Пустой OAuth-токен Яндекса".to_string(),
+            ));
         }
-        acc
+        // Validate candidate token BEFORE replacing any working stored credentials (OpenStation contract)
+        match self.api.verify_account(&clean).await {
+            Ok(acc) => {
+                self.storage.set_auth(Some(clean.clone()), Some(acc.clone())).await;
+                *self.cached_account.write().await = acc.clone();
+                self.invalidate_stream_cache().await;
+                if let Some(uid) = acc.uid {
+                    if let Ok(ids) = self.api.get_user_liked_track_ids(&clean, uid).await {
+                        *self.liked_ids.write().await = ids.into_iter().collect();
+                    }
+                }
+                Ok(acc)
+            }
+            Err(e) if e.is_auth_rejected() => Err((
+                StatusCode::UNAUTHORIZED,
+                "Яндекс не принял OAuth-токен входа".to_string(),
+            )),
+            Err(e) => Err((
+                StatusCode::BAD_GATEWAY,
+                format!("Ошибка проверки аккаунта: {}", e),
+            )),
+        }
+    }
+
+    pub async fn refresh_account_and_likes(&self) -> AccountInfo {
+        let Some(tok) = self.storage.get_token().await else {
+            let def = AccountInfo::default();
+            *self.cached_account.write().await = def.clone();
+            self.liked_ids.write().await.clear();
+            return def;
+        };
+
+        match self.api.verify_account(&tok).await {
+            Ok(acc) => {
+                self.storage.set_auth(Some(tok.clone()), Some(acc.clone())).await;
+                *self.cached_account.write().await = acc.clone();
+                if let Some(uid) = acc.uid {
+                    if let Ok(ids) = self.api.get_user_liked_track_ids(&tok, uid).await {
+                        *self.liked_ids.write().await = ids.into_iter().collect();
+                    }
+                }
+                acc
+            }
+            Err(e) if e.is_auth_rejected() => {
+                // Token explicitly rejected by Yandex: mark unauthenticated without wiping offline data
+                let def = AccountInfo::default();
+                *self.cached_account.write().await = def.clone();
+                self.liked_ids.write().await.clear();
+                def
+            }
+            Err(_) => {
+                // Transient network / offline startup: preserve cached account info (OpenStation policy)
+                let cached = self.storage.get_cached_account().await;
+                if cached.authenticated {
+                    *self.cached_account.write().await = cached.clone();
+                    cached
+                } else {
+                    self.cached_account.read().await.clone()
+                }
+            }
+        }
+    }
+
+    async fn maybe_restore_clean_covers(&self, tracks: &mut [Track]) {
+        let acc = self.cached_account.read().await.clone();
+        if acc.authenticated && !acc.has_plus && !tracks.is_empty() {
+            self.api.restore_clean_covers(tracks).await;
+        }
     }
 
     async fn offline_id_set(&self) -> HashSet<String> {
@@ -158,7 +236,11 @@ impl AppState {
             .storage
             .stream_cache_dir
             .join(format!("{}.{}", safe_tid, ext));
-        tokio::fs::write(&file_path, &bytes)
+        let tmp_path = file_path.with_extension(format!("{}.tmp", ext));
+        tokio::fs::write(&tmp_path, &bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::fs::rename(&tmp_path, &file_path)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -201,7 +283,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Health & Bootstrap
         .route("/api/health", get(api_health))
         .route("/api/bootstrap", get(api_bootstrap))
-        // Auth
+        // Auth (OpenStation + YandexMusicMod-XLam: Desktop Passport OAuth, Device Code OAuth, Token)
+        .route("/api/auth/config", get(api_auth_config))
+        .route("/api/auth/device/start", post(api_device_auth_start))
+        .route("/api/auth/device/poll", post(api_device_auth_poll))
         .route("/api/auth/token", post(api_set_token))
         .route("/api/auth/logout", post(api_logout))
         .route("/api/auth/export", get(api_export_token))
@@ -303,6 +388,91 @@ async fn api_bootstrap(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     }))
 }
 
+async fn api_auth_config() -> impl IntoResponse {
+    Json(json!({
+        "desktopClientId": OAUTH_DESKTOP_CLIENT_ID,
+        "redirectPrefix": OAUTH_REDIRECT_PREFIX,
+        "authorizeUrl": OAUTH_AUTHORIZE_URL,
+    }))
+}
+
+async fn api_device_auth_start(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.api.request_device_code().await {
+        Ok(sess) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "device_code": sess.device_code,
+                "user_code": sess.user_code,
+                "verification_url": sess.verification_url,
+                "interval": sess.interval,
+                "expires_in": sess.expires_in,
+            })),
+        ),
+        Err((status, reason, msg)) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            Json(json!({
+                "ok": false,
+                "reason": reason,
+                "error": msg,
+            })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct DevicePollPayload {
+    device_code: String,
+}
+
+async fn api_device_auth_poll(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<DevicePollPayload>,
+) -> impl IntoResponse {
+    match state.api.poll_device_token(&payload.device_code).await {
+        DevicePollResult::Pending => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "status": "pending", "error": "authorization_pending" })),
+        ),
+        DevicePollResult::SlowDown => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "status": "pending", "error": "slow_down" })),
+        ),
+        DevicePollResult::Denied(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "reason": "denied", "error": msg })),
+        ),
+        DevicePollResult::Expired(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "reason": "expired", "error": msg })),
+        ),
+        DevicePollResult::Error {
+            reason,
+            status,
+            message,
+        } => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            Json(json!({ "ok": false, "reason": reason, "error": message })),
+        ),
+        DevicePollResult::Authorized(access_token) => {
+            match state.authenticate_with_token(&access_token).await {
+                Ok(account) => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "status": "authorized",
+                        "account": account,
+                    })),
+                ),
+                Err((status, msg)) => (
+                    status,
+                    Json(json!({ "ok": false, "reason": "account_check", "error": msg })),
+                ),
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct TokenPayload {
     token: String,
@@ -312,25 +482,20 @@ async fn api_set_token(
     State(state): State<Arc<AppState>>,
     Json(payload): Json<TokenPayload>,
 ) -> impl IntoResponse {
-    state.storage.set_token(Some(payload.token)).await;
-    let account = state.refresh_account_and_likes().await;
-    if !account.authenticated {
-        state.storage.set_token(None).await;
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "ok": false, "error": "Недействительный OAuth-токен Яндекса" })),
-        );
+    match state.authenticate_with_token(&payload.token).await {
+        Ok(account) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "account": account })),
+        ),
+        Err((status, msg)) => (status, Json(json!({ "ok": false, "error": msg }))),
     }
-    (
-        StatusCode::OK,
-        Json(json!({ "ok": true, "account": account })),
-    )
 }
 
 async fn api_logout(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state.storage.set_token(None).await;
+    state.storage.set_auth(None, None).await;
     *state.cached_account.write().await = AccountInfo::default();
     state.liked_ids.write().await.clear();
+    state.invalidate_stream_cache().await;
     Json(json!({ "ok": true }))
 }
 
@@ -355,18 +520,23 @@ async fn api_home(State(state): State<Arc<AppState>>) -> impl IntoResponse {
             &settings.vibe_energy,
             &settings.vibe_diversity,
             None,
+            None,
             &liked,
             &offline
         )
     );
 
-    let (chart_title, chart_tracks) = chart_res.unwrap_or_else(|_| ("Чарт".to_string(), vec![]));
+    let (chart_title, mut chart_tracks) =
+        chart_res.unwrap_or_else(|_| ("Чарт".to_string(), vec![]));
     let new_releases = releases_res.unwrap_or_default();
     let personal_playlists = playlists_res.unwrap_or_default();
-    let (vibe_tracks, vibe_batch_id) = match vibe_res {
-        Ok(b) => (b.tracks, b.batch_id),
-        Err(_) => (vec![], None),
+    let (mut vibe_tracks, vibe_session_id, vibe_batch_id, vibe_promo_ban) = match vibe_res {
+        Ok(b) => (b.tracks, b.session_id, b.batch_id, b.promo_ban),
+        Err(_) => (vec![], None, None, false),
     };
+
+    state.maybe_restore_clean_covers(&mut chart_tracks).await;
+    state.maybe_restore_clean_covers(&mut vibe_tracks).await;
 
     Json(HomeFeed {
         chart_title,
@@ -374,15 +544,19 @@ async fn api_home(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         new_releases,
         personal_playlists,
         vibe_tracks,
+        vibe_session_id,
         vibe_batch_id,
+        vibe_promo_ban,
     })
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct VibeQuery {
     mood: Option<String>,
     energy: Option<String>,
     diversity: Option<String>,
+    session_id: Option<String>,
     last: Option<String>,
 }
 
@@ -406,13 +580,17 @@ async fn api_vibe(
             &mood,
             &energy,
             &diversity,
+            q.session_id.as_deref(),
             q.last.as_deref(),
             &liked,
             &offline,
         )
         .await
     {
-        Ok(batch) => (StatusCode::OK, Json(json!(batch))),
+        Ok(mut batch) => {
+            state.maybe_restore_clean_covers(&mut batch.tracks).await;
+            (StatusCode::OK, Json(json!(batch)))
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": e.to_string(), "tracks": [] })),
@@ -423,6 +601,7 @@ async fn api_vibe(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VibeFeedbackReq {
+    session_id: Option<String>,
     batch_id: Option<String>,
     feedback_type: String,
     track_id: Option<String>,
@@ -438,6 +617,7 @@ async fn api_vibe_feedback(
         .api
         .send_vibe_feedback(
             token.as_deref(),
+            req.session_id.as_deref(),
             req.batch_id.as_deref(),
             &req.feedback_type,
             req.track_id.as_deref(),
@@ -474,7 +654,10 @@ async fn api_search(
         .search(token.as_deref(), text, q.page.unwrap_or(0), &liked, &offline)
         .await
     {
-        Ok(res) => (StatusCode::OK, Json(json!(res))),
+        Ok(mut res) => {
+            state.maybe_restore_clean_covers(&mut res.tracks).await;
+            (StatusCode::OK, Json(json!(res)))
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": e.to_string() })),
@@ -484,7 +667,10 @@ async fn api_search(
 
 async fn api_collection(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let token = state.storage.get_token().await;
-    let acc = state.cached_account.read().await.clone();
+    let mut acc = state.cached_account.read().await.clone();
+    if token.is_some() && acc.uid.is_none() {
+        acc = state.refresh_account_and_likes().await;
+    }
     let offline_tracks = state.storage.get_offline_tracks().await;
     let offline_set: HashSet<String> = offline_tracks.iter().map(|o| o.track.id.clone()).collect();
 
@@ -499,7 +685,7 @@ async fn api_collection(State(state): State<Arc<AppState>>) -> impl IntoResponse
         if let Ok(ids) = likes_res {
             let liked_set: HashSet<String> = ids.iter().cloned().collect();
             *state.liked_ids.write().await = liked_set.clone();
-            let top_ids: Vec<String> = ids.into_iter().take(120).collect();
+            let top_ids: Vec<String> = ids.into_iter().take(250).collect();
             if !top_ids.is_empty() {
                 if let Ok(tracks) = state
                     .api
@@ -510,10 +696,26 @@ async fn api_collection(State(state): State<Arc<AppState>>) -> impl IntoResponse
                 }
             }
         }
+        if liked_tracks.is_empty() {
+            if let Ok(fallback) = state
+                .api
+                .get_user_liked_tracks_playlist_fallback(tok, uid, 150, &offline_set)
+                .await
+            {
+                if !fallback.is_empty() {
+                    let liked_set: HashSet<String> =
+                        fallback.iter().map(|t| t.id.clone()).collect();
+                    *state.liked_ids.write().await = liked_set;
+                    liked_tracks = fallback;
+                }
+            }
+        }
         if let Ok(pls) = pl_res {
             playlists = pls;
         }
     }
+
+    state.maybe_restore_clean_covers(&mut liked_tracks).await;
 
     Json(CollectionData {
         liked_tracks,
@@ -534,7 +736,10 @@ async fn api_album(
         .get_album(token.as_deref(), &id, &liked, &offline)
         .await
     {
-        Ok(detail) => (StatusCode::OK, Json(json!(detail))),
+        Ok(mut detail) => {
+            state.maybe_restore_clean_covers(&mut detail.tracks).await;
+            (StatusCode::OK, Json(json!(detail)))
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": e.to_string() })),
@@ -554,7 +759,12 @@ async fn api_artist(
         .get_artist(token.as_deref(), &id, &liked, &offline)
         .await
     {
-        Ok(detail) => (StatusCode::OK, Json(json!(detail))),
+        Ok(mut detail) => {
+            state
+                .maybe_restore_clean_covers(&mut detail.popular_tracks)
+                .await;
+            (StatusCode::OK, Json(json!(detail)))
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": e.to_string() })),
@@ -574,7 +784,10 @@ async fn api_playlist(
         .get_playlist(token.as_deref(), &uid, &kind, &liked, &offline)
         .await
     {
-        Ok(pl) => (StatusCode::OK, Json(json!(pl))),
+        Ok(mut pl) => {
+            state.maybe_restore_clean_covers(&mut pl.tracks).await;
+            (StatusCode::OK, Json(json!(pl)))
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": e.to_string() })),
@@ -702,7 +915,11 @@ async fn api_put_settings(
     State(state): State<Arc<AppState>>,
     Json(settings): Json<AppSettings>,
 ) -> impl IntoResponse {
+    let prev = state.storage.get_settings().await;
     state.storage.save_settings(settings.clone()).await;
+    if prev.quality != settings.quality || prev.auto_best_quality != settings.auto_best_quality {
+        state.invalidate_stream_cache().await;
+    }
     Json(settings)
 }
 
@@ -959,20 +1176,26 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
 }
 
 fn codec_to_ext(codec: &str) -> &'static str {
-    if codec.contains("flac") {
-        "flac"
-    } else if codec.contains("mp4") || codec.contains("aac") {
+    let c = codec.to_ascii_lowercase();
+    if c.contains("mp4") {
         "m4a"
+    } else if c.contains("flac") {
+        "flac"
+    } else if c.contains("aac") {
+        "aac"
     } else {
         "mp3"
     }
 }
 
 fn codec_to_mime(codec: &str) -> &'static str {
-    if codec.contains("flac") {
-        "audio/flac"
-    } else if codec.contains("mp4") || codec.contains("aac") {
+    let c = codec.to_ascii_lowercase();
+    if c.contains("mp4") {
         "audio/mp4"
+    } else if c.contains("flac") {
+        "audio/flac"
+    } else if c.contains("aac") {
+        "audio/aac"
     } else {
         "audio/mpeg"
     }

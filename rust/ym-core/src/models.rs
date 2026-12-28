@@ -149,7 +149,10 @@ pub struct HomeFeed {
     pub new_releases: Vec<Album>,
     pub personal_playlists: Vec<Playlist>,
     pub vibe_tracks: Vec<Track>,
+    pub vibe_session_id: Option<String>,
     pub vibe_batch_id: Option<String>,
+    #[serde(default)]
+    pub vibe_promo_ban: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -396,6 +399,18 @@ pub struct StreamMetaResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VibeBatch {
+    pub session_id: Option<String>,
     pub batch_id: Option<String>,
     pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub promo_ban: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceCodeSession {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub interval: u64,
+    pub expires_in: u64,
 }

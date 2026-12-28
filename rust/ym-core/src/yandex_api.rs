@@ -1,17 +1,46 @@
 use crate::crypto::{sign_yandex_file_info, sign_yandex_legacy_download, sign_yandex_lyrics};
 use crate::models::{
-    AccountInfo, Album, AlbumDetail, Artist, ArtistDetail, AudioQuality, LyricLine,
-    LyricsResponse, Playlist, ResolvedStream, SearchResults, Track, VibeBatch,
+    AccountInfo, Album, AlbumDetail, Artist, ArtistDetail, AudioQuality, DeviceCodeSession,
+    LyricLine, LyricsResponse, Playlist, ResolvedStream, SearchResults, Track, VibeBatch,
 };
+use crate::storage::normalize_oauth_token;
 use chrono::Utc;
 use reqwest::{header, Client};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::RwLock;
 
 const API_BASE: &str = "https://api.music.yandex.net";
 const CLIENT_HEADER: &str = "YandexMusicDesktopAppWindows/5.86.0";
+const DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+    (KHTML, like Gecko) YandexMusic/5.86.0 Chrome/126.0.0.0 Electron/31.0.0 Safari/537.36";
+const VIBE_FROM: &str = "web-home-rup_main-radio-personal";
+
+/// Official Yandex Music Desktop (YandexMusicMod-XLam / OpenStation) OAuth client ID.
+pub const OAUTH_DESKTOP_CLIENT_ID: &str = "97fe03033fa34407ac9bcf91d5afed5b";
+pub const OAUTH_REDIRECT_PREFIX: &str = "music-application://desktop/oauth";
+pub const OAUTH_AUTHORIZE_URL: &str = "https://oauth.yandex.ru/authorize?response_type=token&display=popup\
+    &scope=music%3Acontent&scope=music%3Aread&scope=music%3Awrite\
+    &client_id=97fe03033fa34407ac9bcf91d5afed5b\
+    &redirect_uri=music-application%3A%2F%2Fdesktop%2Foauth\
+    &origin=music_desktop&language=ru";
+
+/// OpenStation Device Code OAuth client credentials (`https://ya.ru/device`).
+pub const OAUTH_DEVICE_CLIENT_ID: &str = "23cabbbdc6cd418abb4b39c32c41195d";
+pub const OAUTH_DEVICE_CLIENT_SECRET: &str = "53bc75238f0c4d08a118e51fe9203300";
+
+const ALL_CODECS: &[&str] = &[
+    "flac",
+    "aac",
+    "he-aac",
+    "mp3",
+    "flac-mp4",
+    "aac-mp4",
+    "he-aac-mp4",
+];
+const STANDARD_CODECS: &[&str] = &["mp3", "aac", "aac-mp4", "he-aac"];
 
 #[derive(Debug, Error)]
 pub enum ApiError {
@@ -25,8 +54,29 @@ pub enum ApiError {
     AuthRequired,
 }
 
+impl ApiError {
+    pub fn is_auth_rejected(&self) -> bool {
+        matches!(self, ApiError::Status(401 | 403, _) | ApiError::AuthRequired)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DevicePollResult {
+    Pending,
+    SlowDown,
+    Expired(String),
+    Denied(String),
+    Error {
+        reason: String,
+        status: u16,
+        message: String,
+    },
+    Authorized(String),
+}
+
 pub struct YandexMusicClient {
     http: Client,
+    clean_cover_cache: RwLock<HashMap<String, String>>,
 }
 
 impl YandexMusicClient {
@@ -34,10 +84,13 @@ impl YandexMusicClient {
         let http = Client::builder()
             .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(10))
-            .user_agent("Yandex-Music-API")
+            .user_agent(DESKTOP_USER_AGENT)
             .build()
             .expect("Failed to construct reqwest client");
-        Self { http }
+        Self {
+            http,
+            clean_cover_cache: RwLock::new(HashMap::new()),
+        }
     }
 
     pub fn http(&self) -> &Client {
@@ -46,13 +99,18 @@ impl YandexMusicClient {
 
     fn build_headers(&self, token: Option<&str>) -> header::HeaderMap {
         let mut h = header::HeaderMap::new();
+        h.insert(header::ACCEPT, "application/json".parse().unwrap());
         h.insert("X-Yandex-Music-Client", CLIENT_HEADER.parse().unwrap());
         h.insert("X-Yandex-Music-Frontend", "new".parse().unwrap());
-        h.insert("X-Yandex-Music-Without-Invocation-Info", "1".parse().unwrap());
+        h.insert(
+            "X-Yandex-Music-Without-Invocation-Info",
+            "1".parse().unwrap(),
+        );
         h.insert("Accept-Language", "ru".parse().unwrap());
         if let Some(tok) = token {
-            if !tok.is_empty() {
-                if let Ok(val) = format!("OAuth {}", tok).parse() {
+            let clean = normalize_oauth_token(tok);
+            if !clean.is_empty() {
+                if let Ok(val) = format!("OAuth {}", clean).parse() {
                     h.insert(header::AUTHORIZATION, val);
                 }
             }
@@ -77,7 +135,7 @@ impl YandexMusicClient {
         if !status.is_success() {
             return Err(ApiError::Status(
                 status.as_u16(),
-                text.chars().take(200).collect(),
+                text.chars().take(240).collect(),
             ));
         }
         let val: Value =
@@ -104,7 +162,7 @@ impl YandexMusicClient {
         if !status.is_success() {
             return Err(ApiError::Status(
                 status.as_u16(),
-                text.chars().take(200).collect(),
+                text.chars().take(240).collect(),
             ));
         }
         let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -130,79 +188,270 @@ impl YandexMusicClient {
         if !status.is_success() {
             return Err(ApiError::Status(
                 status.as_u16(),
-                text.chars().take(200).collect(),
+                text.chars().take(240).collect(),
             ));
         }
         let val: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         Ok(unwrap_result(val))
     }
 
+    // =========================================================================
+    // OpenStation Device Code OAuth (`https://ya.ru/device`)
+    // =========================================================================
+
+    pub async fn request_device_code(&self) -> Result<DeviceCodeSession, (u16, &'static str, String)> {
+        let body = format!(
+            "client_id={}&scope={}",
+            urlencoding::encode(OAUTH_DEVICE_CLIENT_ID),
+            urlencoding::encode("music:content music:read music:write")
+        );
+        let resp = self
+            .http
+            .post("https://oauth.yandex.ru/device/code")
+            .timeout(Duration::from_secs(12))
+            .header(
+                header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded; charset=UTF-8",
+            )
+            .header(header::ACCEPT, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| {
+                (
+                    502,
+                    "network",
+                    "Не удалось связаться с Яндексом. Проверьте подключение к интернету.".to_string(),
+                )
+            })?;
+
+        let status = resp.status().as_u16();
+        let raw = resp.text().await.unwrap_or_default();
+        if status == 429 {
+            return Err((
+                429,
+                "rate_limit",
+                "Слишком много запросов. Попробуйте через минуту.".to_string(),
+            ));
+        }
+        if !(200..300).contains(&status) {
+            return Err((
+                502,
+                "provider",
+                "Яндекс не выдал код входа. Попробуйте ещё раз.".to_string(),
+            ));
+        }
+        parse_device_code_json(&raw).ok_or_else(|| {
+            (
+                502,
+                "provider",
+                "Яндекс прислал неполный код. Запросите новый.".to_string(),
+            )
+        })
+    }
+
+    pub async fn poll_device_token(&self, device_code: &str) -> DevicePollResult {
+        if device_code.is_empty() || device_code.len() > 1024 {
+            return DevicePollResult::Error {
+                reason: "invalid_code".to_string(),
+                status: 400,
+                message: "Запросите новый код входа.".to_string(),
+            };
+        }
+        // Preserve opaque device_code characters like "+", "/" and "=" via percent-encoding.
+        let body = format!(
+            "grant_type=device_code&code={}&client_id={}&client_secret={}",
+            urlencoding::encode(device_code),
+            urlencoding::encode(OAUTH_DEVICE_CLIENT_ID),
+            urlencoding::encode(OAUTH_DEVICE_CLIENT_SECRET),
+        );
+        let resp = match self
+            .http
+            .post("https://oauth.yandex.ru/token")
+            .timeout(Duration::from_secs(12))
+            .header(
+                header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded; charset=UTF-8",
+            )
+            .header(header::ACCEPT, "application/json")
+            .body(body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                return DevicePollResult::Error {
+                    reason: "network".to_string(),
+                    status: 502,
+                    message: "Нет связи с Яндексом. Проверьте подключение к интернету.".to_string(),
+                };
+            }
+        };
+        let status = resp.status().as_u16();
+        let raw = resp.text().await.unwrap_or_default();
+        classify_device_token_response(status, &raw)
+    }
+
+    // =========================================================================
+    // Account Verification (OpenStation `YandexAccountSync` + XLam `/account/about`)
+    // =========================================================================
+
+    /// Strictly verifies a Yandex OAuth token against `/account/about` (and enriches from `/account/status`).
+    /// Distinguishes 401/403 rejection from transient network errors.
+    pub async fn verify_account(&self, raw_token: &str) -> Result<AccountInfo, ApiError> {
+        let tok = normalize_oauth_token(raw_token);
+        if tok.is_empty() {
+            return Err(ApiError::AuthRequired);
+        }
+
+        // Primary check: `/account/about` (used by both YandexMusicMod-XLam and OpenStation)
+        let about_res = self.get_json("/account/about", Some(&tok)).await;
+        let mut account = match about_res {
+            Ok(val) => parse_account_json(&val),
+            Err(e) if e.is_auth_rejected() => return Err(e),
+            Err(first_err) => {
+                // Fallback to `/account/status` if `/account/about` failed transiently
+                let status_val = self
+                    .get_json("/account/status", Some(&tok))
+                    .await
+                    .map_err(|e2| {
+                        if e2.is_auth_rejected() {
+                            e2
+                        } else {
+                            first_err
+                        }
+                    })?;
+                parse_account_json(&status_val)
+            }
+        };
+
+        // Enrich with `/account/status` for displayName, defaultEmail, plus.hasPlus
+        if let Ok(status_val) = self.get_json("/account/status", Some(&tok)).await {
+            let enriched = parse_account_json(&status_val);
+            if account.uid.is_none() {
+                account.uid = enriched.uid;
+            }
+            if account.login.is_none() {
+                account.login = enriched.login;
+            }
+            if enriched.display_name.is_some() {
+                account.display_name = enriched.display_name;
+            }
+            if enriched.email.is_some() {
+                account.email = enriched.email;
+            }
+            if enriched.has_plus {
+                account.has_plus = true;
+            }
+            if enriched.avatar_url.is_some() {
+                account.avatar_url = enriched.avatar_url;
+            }
+        }
+
+        if account.uid.is_some() {
+            account.authenticated = true;
+            Ok(account)
+        } else {
+            Err(ApiError::Status(
+                401,
+                "Не удалось подтвердить вход в Яндекс Музыку".to_string(),
+            ))
+        }
+    }
+
     pub async fn account_info(&self, token: Option<&str>) -> AccountInfo {
         let Some(tok) = token else {
             return AccountInfo::default();
         };
-        if tok.is_empty() {
-            return AccountInfo::default();
-        }
-        // Try /account/status first (richest metadata including Plus status & avatar)
-        if let Ok(val) = self.get_json("/account/status", Some(tok)).await {
-            let acc = val.get("account").unwrap_or(&val);
-            let uid = acc.get("uid").and_then(|v| v.as_u64());
-            if uid.is_some() {
-                let login = acc.get("login").and_then(|v| v.as_str()).map(String::from);
-                let display_name = acc
-                    .get("displayName")
-                    .or_else(|| acc.get("fullName"))
-                    .or_else(|| acc.get("login"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let email = val
-                    .get("defaultEmail")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let has_plus = val
-                    .pointer("/plus/hasPlus")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let avatar_url = acc
-                    .get("uid")
-                    .and_then(|v| v.as_u64())
-                    .map(|_| "https://avatars.mds.yandex.net/get-yapic/0/0-0/islands-200".to_string());
-                return AccountInfo {
-                    authenticated: true,
-                    uid,
-                    login,
-                    display_name,
-                    email,
-                    has_plus,
-                    avatar_url,
-                };
-            }
-        }
-        // Fallback /account/about
-        if let Ok(val) = self.get_json("/account/about", Some(tok)).await {
-            if let Some(uid) = val.get("uid").and_then(|v| v.as_u64()) {
-                return AccountInfo {
-                    authenticated: true,
-                    uid: Some(uid),
-                    login: val.get("login").and_then(|v| v.as_str()).map(String::from),
-                    display_name: val
-                        .get("publicName")
-                        .or_else(|| val.get("login"))
-                        .and_then(|v| v.as_str())
-                        .map(String::from),
-                    email: None,
-                    has_plus: val
-                        .pointer("/hasOptions")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| !arr.is_empty())
-                        .unwrap_or(false),
-                    avatar_url: None,
-                };
-            }
-        }
-        AccountInfo::default()
+        self.verify_account(tok).await.unwrap_or_default()
     }
+
+    // =========================================================================
+    // XLam Clean Cover Restoration (strips Yandex's non-Plus promotional covers)
+    // =========================================================================
+
+    pub async fn restore_clean_covers(&self, tracks: &mut [Track]) {
+        if tracks.is_empty() {
+            return;
+        }
+        let mut missing_ids: Vec<String> = Vec::new();
+        {
+            let cache = self.clean_cover_cache.read().await;
+            let mut seen = HashSet::new();
+            for tr in tracks.iter_mut() {
+                let clean_id = clean_track_id(&tr.id);
+                if clean_id.is_empty() {
+                    continue;
+                }
+                if let Some(clean_cover) = cache.get(clean_id) {
+                    if !clean_cover.is_empty() {
+                        tr.cover_uri = Some(clean_cover.clone());
+                    }
+                } else if seen.insert(clean_id.to_string()) {
+                    missing_ids.push(clean_id.to_string());
+                }
+            }
+        }
+
+        if missing_ids.is_empty() {
+            return;
+        }
+
+        let mut fetched: HashMap<String, String> = HashMap::new();
+        for chunk in missing_ids.chunks(60) {
+            let joined = chunk.join(",");
+            let path = format!(
+                "/tracks?trackIds={}&removeDuplicates=false&withProgress=true",
+                urlencoding::encode(&joined)
+            );
+            // Request WITHOUT Authorization header (exact YandexMusicMod-XLam technique)
+            if let Ok(val) = self.get_json(&path, None).await {
+                if let Some(arr) = val.as_array() {
+                    for item in arr {
+                        if let Some(id) = item.get("id").and_then(value_as_id) {
+                            let clean_id = clean_track_id(&id).to_string();
+                            let cover = item
+                                .get("coverUri")
+                                .or_else(|| item.get("ogImage"))
+                                .or_else(|| item.pointer("/albums/0/coverUri"))
+                                .and_then(|v| v.as_str())
+                                .map(String::from);
+                            if let Some(c) = cover {
+                                if !c.is_empty() {
+                                    fetched.insert(clean_id, c);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if fetched.is_empty() {
+            return;
+        }
+
+        {
+            let mut cache = self.clean_cover_cache.write().await;
+            if cache.len() > 2500 {
+                cache.clear();
+            }
+            for (k, v) in &fetched {
+                cache.insert(k.clone(), v.clone());
+            }
+        }
+
+        for tr in tracks.iter_mut() {
+            let clean_id = clean_track_id(&tr.id);
+            if let Some(clean_cover) = fetched.get(clean_id) {
+                tr.cover_uri = Some(clean_cover.clone());
+            }
+        }
+    }
+
+    // =========================================================================
+    // Discovery, Chart, New Releases, Personal Playlists
+    // =========================================================================
 
     pub async fn get_chart(
         &self,
@@ -222,6 +471,9 @@ impl YandexMusicClient {
             for (idx, item) in arr.iter().take(50).enumerate() {
                 let tr_val = item.get("track").unwrap_or(item);
                 if let Some(mut tr) = parse_track(tr_val) {
+                    if is_promo_ban_track(&tr) || !tr.available {
+                        continue;
+                    }
                     tr.chart_position = item
                         .pointer("/chart/position")
                         .and_then(|v| v.as_u64())
@@ -298,18 +550,103 @@ impl YandexMusicClient {
         Ok(playlists)
     }
 
+    // =========================================================================
+    // «Моя волна» — Modern Rotor Session v2 (OpenStation & YandexMusicMod-XLam)
+    // =========================================================================
+
     pub async fn get_my_vibe(
         &self,
         token: Option<&str>,
         mood: &str,
         energy: &str,
         diversity: &str,
+        session_id: Option<&str>,
         queue_last_id: Option<&str>,
         liked_ids: &HashSet<String>,
         offline_ids: &HashSet<String>,
     ) -> Result<VibeBatch, ApiError> {
-        if let Some(tok) = token {
-            // Apply optional wave tuning settings if non-default
+        if let Some(tok) = token.filter(|t| !t.is_empty()) {
+            let queue_vec: Vec<String> = queue_last_id
+                .filter(|q| !q.trim().is_empty())
+                .map(|q| {
+                    q.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            // 1) Refill existing Rotor Session v2 if we already have a session_id
+            if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+                let body = serde_json::json!({ "queue": queue_vec });
+                let path = format!("/rotor/session/{}/tracks", urlencoding::encode(sid));
+                if let Ok(val) = self.post_json(&path, &body, Some(tok)).await {
+                    let (batch_id, tracks, promo_ban) =
+                        parse_rotor_sequence(&val, liked_ids, offline_ids);
+                    if promo_ban || !tracks.is_empty() {
+                        return Ok(VibeBatch {
+                            session_id: Some(sid.to_string()),
+                            batch_id,
+                            tracks,
+                            promo_ban,
+                        });
+                    }
+                }
+            }
+
+            // 2) Start a fresh Rotor Session v2 (`POST /rotor/session/new`) — OpenStation & XLam protocol
+            let mut seeds: Vec<String> = vec!["user:onyourwave".to_string()];
+            if mood != "all" && !mood.is_empty() {
+                seeds.push(format!("moodEnergy:{}", mood));
+            } else if energy != "all" && !energy.is_empty() {
+                seeds.push(format!("moodEnergy:{}", energy));
+            }
+            if diversity != "default" && !diversity.is_empty() {
+                seeds.push(format!("diversity:{}", diversity));
+            }
+
+            let new_body = serde_json::json!({
+                "seeds": seeds,
+                "queue": queue_vec,
+                "includeTracksInResponse": true,
+                "includeWaveModel": true,
+                "allowExplicit": true,
+                "interactive": true,
+            });
+            if let Ok(val) = self
+                .post_json("/rotor/session/new", &new_body, Some(tok))
+                .await
+            {
+                let radio_sid = val
+                    .get("radioSessionId")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let (batch_id, tracks, promo_ban) =
+                    parse_rotor_sequence(&val, liked_ids, offline_ids);
+                if promo_ban {
+                    return Ok(VibeBatch {
+                        session_id: radio_sid,
+                        batch_id,
+                        tracks: Vec::new(),
+                        promo_ban: true,
+                    });
+                }
+                if !tracks.is_empty() {
+                    if let Some(ref sid) = radio_sid {
+                        let _ = self
+                            .send_vibe_feedback(Some(tok), Some(sid), None, "radioStarted", None, 0.0)
+                            .await;
+                    }
+                    return Ok(VibeBatch {
+                        session_id: radio_sid,
+                        batch_id,
+                        tracks,
+                        promo_ban: false,
+                    });
+                }
+            }
+
+            // 3) Legacy Rotor station fallback
             if mood != "all" || energy != "all" || diversity != "default" {
                 let mut body = serde_json::Map::new();
                 if mood != "all" && !mood.is_empty() {
@@ -318,7 +655,10 @@ impl YandexMusicClient {
                     body.insert("moodEnergy".to_string(), Value::String(energy.to_string()));
                 }
                 if diversity != "default" && !diversity.is_empty() {
-                    body.insert("diversity".to_string(), Value::String(diversity.to_string()));
+                    body.insert(
+                        "diversity".to_string(),
+                        Value::String(diversity.to_string()),
+                    );
                 }
                 if !body.is_empty() {
                     let _ = self
@@ -331,31 +671,23 @@ impl YandexMusicClient {
                 }
             }
 
-            let path = match queue_last_id {
-                Some(q) if !q.is_empty() => format!(
+            let path = match queue_last_id.filter(|q| !q.is_empty()) {
+                Some(q) => format!(
                     "/rotor/station/user:onyourwave/tracks?settings2=true&queue={}",
                     urlencoding::encode(q)
                 ),
-                _ => "/rotor/station/user:onyourwave/tracks?settings2=true".to_string(),
+                None => "/rotor/station/user:onyourwave/tracks?settings2=true".to_string(),
             };
             if let Ok(val) = self.get_json(&path, Some(tok)).await {
-                let batch_id = val
-                    .get("batchId")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let mut tracks = Vec::new();
-                if let Some(seq) = val.get("sequence").and_then(|v| v.as_array()) {
-                    for item in seq {
-                        let tr_val = item.get("track").unwrap_or(item);
-                        if let Some(mut tr) = parse_track(tr_val) {
-                            tr.liked = liked_ids.contains(&tr.id);
-                            tr.offline = offline_ids.contains(&tr.id);
-                            tracks.push(tr);
-                        }
-                    }
-                }
-                if !tracks.is_empty() {
-                    return Ok(VibeBatch { batch_id, tracks });
+                let (batch_id, tracks, promo_ban) =
+                    parse_rotor_sequence(&val, liked_ids, offline_ids);
+                if promo_ban || !tracks.is_empty() {
+                    return Ok(VibeBatch {
+                        session_id: None,
+                        batch_id,
+                        tracks,
+                        promo_ban,
+                    });
                 }
             }
         }
@@ -366,32 +698,69 @@ impl YandexMusicClient {
         chart_tracks.rotate_left(offset);
         chart_tracks.truncate(15);
         Ok(VibeBatch {
+            session_id: None,
             batch_id: None,
             tracks: chart_tracks,
+            promo_ban: false,
         })
     }
 
     pub async fn send_vibe_feedback(
         &self,
         token: Option<&str>,
+        session_id: Option<&str>,
         batch_id: Option<&str>,
         feedback_type: &str,
         track_id: Option<&str>,
         played_seconds: f64,
     ) -> Result<(), ApiError> {
-        let Some(tok) = token else {
+        let Some(tok) = token.filter(|t| !t.is_empty()) else {
             return Ok(());
         };
-        let path = match batch_id {
-            Some(b) if !b.is_empty() => format!(
+        let ts = Utc::now().to_rfc3339();
+
+        // Rotor Session v2 feedback (`POST /rotor/session/{sid}/feedback/`)
+        if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+            let mut ev = serde_json::json!({
+                "type": feedback_type,
+                "timestamp": ts,
+            });
+            if feedback_type == "radioStarted" {
+                ev["from"] = Value::String(VIBE_FROM.to_string());
+            } else {
+                if let Some(tid) = track_id.filter(|s| !s.is_empty()) {
+                    ev["trackId"] = Value::String(tid.to_string());
+                }
+                if played_seconds > 0.0 {
+                    ev["totalPlayedSeconds"] =
+                        serde_json::json!((played_seconds * 1000.0).round() / 1000.0);
+                }
+            }
+            let mut body = serde_json::json!({
+                "event": ev,
+                "from": VIBE_FROM,
+            });
+            if feedback_type != "radioStarted" {
+                if let Some(b) = batch_id.filter(|s| !s.is_empty()) {
+                    body["batchId"] = Value::String(b.to_string());
+                }
+            }
+            let path = format!("/rotor/session/{}/feedback/", urlencoding::encode(sid));
+            let _ = self.post_json(&path, &body, Some(tok)).await;
+            return Ok(());
+        }
+
+        // Legacy station feedback fallback
+        let path = match batch_id.filter(|b| !b.is_empty()) {
+            Some(b) => format!(
                 "/rotor/station/user:onyourwave/feedback?batch-id={}",
                 urlencoding::encode(b)
             ),
-            _ => "/rotor/station/user:onyourwave/feedback".to_string(),
+            None => "/rotor/station/user:onyourwave/feedback".to_string(),
         };
         let mut body = serde_json::json!({
             "type": feedback_type,
-            "timestamp": Utc::now().to_rfc3339(),
+            "timestamp": ts,
         });
         if let Some(tid) = track_id {
             body["trackId"] = Value::String(tid.to_string());
@@ -402,6 +771,10 @@ impl YandexMusicClient {
         let _ = self.post_json(&path, &body, Some(tok)).await;
         Ok(())
     }
+
+    // =========================================================================
+    // Search, Albums, Artists, Playlists, Collection & Likes
+    // =========================================================================
 
     pub async fn search(
         &self,
@@ -422,6 +795,9 @@ impl YandexMusicClient {
         if let Some(arr) = val.pointer("/tracks/results").and_then(|v| v.as_array()) {
             for item in arr {
                 if let Some(mut tr) = parse_track(item) {
+                    if is_promo_ban_track(&tr) || !tr.available {
+                        continue;
+                    }
                     tr.liked = liked_ids.contains(&tr.id);
                     tr.offline = offline_ids.contains(&tr.id);
                     tracks.push(tr);
@@ -481,6 +857,9 @@ impl YandexMusicClient {
                 if let Some(arr) = vol.as_array() {
                     for item in arr {
                         if let Some(mut tr) = parse_track(item) {
+                            if is_promo_ban_track(&tr) || !tr.available {
+                                continue;
+                            }
                             if tr.cover_uri.is_none() {
                                 tr.cover_uri = album.cover_uri.clone();
                             }
@@ -513,6 +892,9 @@ impl YandexMusicClient {
         if let Some(arr) = val.get("popularTracks").and_then(|v| v.as_array()) {
             for item in arr {
                 if let Some(mut tr) = parse_track(item) {
+                    if is_promo_ban_track(&tr) || !tr.available {
+                        continue;
+                    }
                     tr.liked = liked_ids.contains(&tr.id);
                     tr.offline = offline_ids.contains(&tr.id);
                     popular_tracks.push(tr);
@@ -566,6 +948,36 @@ impl YandexMusicClient {
         Ok(ids)
     }
 
+    /// Fallback liked tracks loader via built-in playlist `kind=3` (OpenStation `YandexMusicApi.kt:2018`).
+    pub async fn get_user_liked_tracks_playlist_fallback(
+        &self,
+        token: &str,
+        uid: u64,
+        limit: usize,
+        offline_ids: &HashSet<String>,
+    ) -> Result<Vec<Track>, ApiError> {
+        let path = format!(
+            "/users/{}/playlists/3?richTracks=true&page=0&pageSize={}",
+            uid, limit
+        );
+        let val = self.get_json(&path, Some(token)).await?;
+        let mut tracks = Vec::new();
+        if let Some(arr) = val.get("tracks").and_then(|v| v.as_array()) {
+            for item in arr {
+                let tr_val = item.get("track").unwrap_or(item);
+                if let Some(mut tr) = parse_track(tr_val) {
+                    if is_promo_ban_track(&tr) || !tr.available {
+                        continue;
+                    }
+                    tr.liked = true;
+                    tr.offline = offline_ids.contains(&tr.id);
+                    tracks.push(tr);
+                }
+            }
+        }
+        Ok(tracks)
+    }
+
     pub async fn get_tracks_by_ids(
         &self,
         token: Option<&str>,
@@ -574,14 +986,26 @@ impl YandexMusicClient {
         offline_ids: &HashSet<String>,
     ) -> Result<Vec<Track>, ApiError> {
         let mut out = Vec::new();
-        for chunk in ids.chunks(60) {
+        for chunk in ids.chunks(80) {
             let joined = chunk.join(",");
-            let val = self
-                .post_form("/tracks", &[("track-ids", joined.as_str())], token)
-                .await?;
+            // Primary: Desktop 5.86.0 GET endpoint (OpenStation & XLam)
+            let get_path = format!(
+                "/tracks?trackIds={}&removeDuplicates=false&withProgress=true",
+                urlencoding::encode(&joined)
+            );
+            let val = match self.get_json(&get_path, token).await {
+                Ok(v) if v.is_array() => v,
+                _ => {
+                    self.post_form("/tracks", &[("track-ids", joined.as_str())], token)
+                        .await?
+                }
+            };
             if let Some(arr) = val.as_array() {
                 for item in arr {
                     if let Some(mut tr) = parse_track(item) {
+                        if is_promo_ban_track(&tr) || !tr.available {
+                            continue;
+                        }
                         tr.liked = liked_ids.contains(&tr.id);
                         tr.offline = offline_ids.contains(&tr.id);
                         out.push(tr);
@@ -626,6 +1050,9 @@ impl YandexMusicClient {
             for item in arr {
                 let tr_val = item.get("track").unwrap_or(item);
                 if let Some(mut tr) = parse_track(tr_val) {
+                    if is_promo_ban_track(&tr) || !tr.available {
+                        continue;
+                    }
                     tr.liked = liked_ids.contains(&tr.id);
                     tr.offline = offline_ids.contains(&tr.id);
                     tracks.push(tr);
@@ -637,9 +1064,23 @@ impl YandexMusicClient {
     }
 
     pub async fn like_track(&self, token: &str, uid: u64, track_id: &str) -> Result<(), ApiError> {
+        let clean = clean_track_id(track_id);
+        // Primary: Desktop/OpenStation endpoint
+        let query_path = format!(
+            "/users/{}/likes/tracks/add?track-id={}",
+            uid,
+            urlencoding::encode(clean)
+        );
+        if self
+            .post_json(&query_path, &serde_json::json!({}), Some(token))
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
         let path = format!("/users/{}/likes/tracks/add-multiple", uid);
         let _ = self
-            .post_form(&path, &[("track-ids", track_id)], Some(token))
+            .post_form(&path, &[("track-ids", clean)], Some(token))
             .await?;
         Ok(())
     }
@@ -650,82 +1091,180 @@ impl YandexMusicClient {
         uid: u64,
         track_id: &str,
     ) -> Result<(), ApiError> {
+        let clean = clean_track_id(track_id);
+        let query_path = format!(
+            "/users/{}/likes/tracks/{}/remove",
+            uid,
+            urlencoding::encode(clean)
+        );
+        if self
+            .post_json(&query_path, &serde_json::json!({}), Some(token))
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
         let path = format!("/users/{}/likes/tracks/remove", uid);
         let _ = self
-            .post_form(&path, &[("track-ids", track_id)], Some(token))
+            .post_form(&path, &[("track-ids", clean)], Some(token))
             .await?;
         Ok(())
     }
 
-    /// Resolves audio stream URL & optional AES-128-CTR decryption key.
-    /// 1) Authenticated: tries `/get-file-info` (supports lossless FLAC, high AAC/MP3 via `encraw`).
-    /// 2) Fallback / Guest: uses `/tracks/{id}/download-info` XML + MD5 signing.
+    // =========================================================================
+    // Audio Stream Resolution — OpenStation + YandexMusicMod-XLam Pipeline
+    // =========================================================================
+
+    /// Resolves audio stream URL & optional AES-128-CTR decryption key:
+    /// 1) Authenticated: tries `/get-file-info` with XLam/OpenStation HMAC signing,
+    ///    ad-track mismatch retry loop (`downloadInfo.trackId != trackId`), and
+    ///    multi-tier quality + transport (`raw` / `encraw`) cascade.
+    /// 2) Fallback / Guest: classic `/tracks/{id}/download-info` XML + MD5 signing.
     pub async fn resolve_stream(
         &self,
         token: Option<&str>,
         track_id: &str,
         quality: AudioQuality,
     ) -> Result<ResolvedStream, ApiError> {
-        if let Some(tok) = token {
-            if !tok.is_empty() {
-                if let Ok(stream) = self.resolve_file_info_encraw(tok, track_id, quality).await {
-                    return Ok(stream);
+        let clean_id = clean_track_id(track_id);
+
+        if let Some(tok) = token.filter(|t| !t.is_empty()) {
+            let tiers: &[(&str, &[&str], &str)] = match quality {
+                AudioQuality::Lossless => &[
+                    ("lossless", ALL_CODECS, "encraw"),
+                    ("nq", ALL_CODECS, "encraw"),
+                    ("normal", STANDARD_CODECS, "raw"),
+                    ("normal", STANDARD_CODECS, "encraw"),
+                ],
+                AudioQuality::Nq => &[
+                    ("nq", STANDARD_CODECS, "raw"),
+                    ("nq", STANDARD_CODECS, "encraw"),
+                    ("normal", STANDARD_CODECS, "raw"),
+                    ("normal", STANDARD_CODECS, "encraw"),
+                ],
+                AudioQuality::Lq => &[
+                    ("lq", STANDARD_CODECS, "raw"),
+                    ("lq", STANDARD_CODECS, "encraw"),
+                ],
+            };
+
+            for &(q_str, codecs, transport) in tiers {
+                match self
+                    .try_fetch_file_info(tok, clean_id, q_str, codecs, transport, 6)
+                    .await
+                {
+                    Ok(Some(stream)) => return Ok(stream),
+                    Ok(None) => continue,
+                    Err(e) if e.is_auth_rejected() => return Err(e),
+                    Err(_) => continue,
                 }
             }
         }
-        self.resolve_legacy_download_info(token, track_id, quality)
+
+        self.resolve_legacy_download_info(token, clean_id, quality)
             .await
     }
 
-    async fn resolve_file_info_encraw(
+    async fn try_fetch_file_info(
         &self,
         token: &str,
-        track_id: &str,
-        quality: AudioQuality,
-    ) -> Result<ResolvedStream, ApiError> {
-        let ts = Utc::now().timestamp();
-        let codecs = ["flac", "aac", "he-aac", "mp3", "flac-mp4", "aac-mp4", "he-aac-mp4"];
-        let transports = "encraw";
-        let q = quality.as_api_str();
+        clean_id: &str,
+        quality_str: &str,
+        codecs: &[&str],
+        transport: &str,
+        max_attempts: usize,
+    ) -> Result<Option<ResolvedStream>, ApiError> {
+        let codecs_csv = urlencoding::encode(&codecs.join(",")).into_owned();
 
-        let sign = sign_yandex_file_info(ts, track_id, q, &codecs, transports)
-            .map_err(|e| ApiError::Parse(e.to_string()))?;
+        for attempt in 0..max_attempts {
+            let ts = Utc::now().timestamp();
+            let sign = sign_yandex_file_info(ts, clean_id, quality_str, codecs, transport)
+                .map_err(|e| ApiError::Parse(e.to_string()))?;
 
-        let path = format!(
-            "/get-file-info?ts={}&trackId={}&quality={}&codecs={}&transports={}&sign={}",
-            ts,
-            urlencoding::encode(track_id),
-            q,
-            urlencoding::encode(&codecs.join(",")),
-            transports,
-            urlencoding::encode(&sign)
-        );
+            let path = format!(
+                "/get-file-info?ts={}&trackId={}&quality={}&codecs={}&transports={}&sign={}",
+                ts,
+                urlencoding::encode(clean_id),
+                quality_str,
+                codecs_csv,
+                transport,
+                urlencoding::encode(&sign)
+            );
 
-        let val = self.get_json(&path, Some(token)).await?;
-        let info = val.get("downloadInfo").unwrap_or(&val);
-        let url = info
-            .get("url")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ApiError::Parse("Missing downloadInfo.url".into()))?
-            .to_string();
-        let codec = info
-            .get("codec")
-            .and_then(|v| v.as_str())
-            .unwrap_or("mp3")
-            .to_string();
-        let bitrate = info
-            .get("bitrate")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(if codec.contains("flac") { 1000 } else { 320 }) as u32;
-        let key = info.get("key").and_then(|v| v.as_str()).map(String::from);
+            let val = match self.get_json(&path, Some(token)).await {
+                Ok(v) => v,
+                Err(e) if e.is_auth_rejected() => return Err(e),
+                Err(_) => return Ok(None),
+            };
 
-        Ok(ResolvedStream {
-            url,
-            codec,
-            bitrate_kbps: bitrate,
-            encryption_key_hex: key,
-            is_preview: false,
-        })
+            let info = val.get("downloadInfo").unwrap_or(&val);
+            if info.get("error").is_some() {
+                return Ok(None);
+            }
+
+            // YandexMusicMod-XLam & OpenStation ad-track bypass:
+            // Yandex occasionally injects a different ad trackId in downloadInfo; retry until clean match.
+            if let Some(ret_id) = info.get("trackId").and_then(value_as_id) {
+                let ret_clean = clean_track_id(&ret_id);
+                if !ret_clean.is_empty() && ret_clean != clean_id {
+                    tracing::warn!(
+                        "get-file-info ad-track mismatch ({} != {}), retry {}/{}",
+                        ret_clean,
+                        clean_id,
+                        attempt + 1,
+                        max_attempts
+                    );
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    continue;
+                }
+            }
+
+            let url = info
+                .get("url")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    info.get("urls")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                });
+            let Some(url_str) = url else {
+                return Ok(None);
+            };
+
+            let codec = info
+                .get("codec")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mp3")
+                .to_string();
+            let bitrate = info
+                .get("bitrate")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(if codec.contains("flac") { 1000 } else { 320 })
+                as u32;
+            let ret_transport = info
+                .get("transport")
+                .and_then(|v| v.as_str())
+                .unwrap_or(transport)
+                .to_ascii_lowercase();
+            let key = info
+                .get("key")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|k| k.len() == 32 && ret_transport.contains("enc"));
+
+            return Ok(Some(ResolvedStream {
+                url: url_str.to_string(),
+                codec,
+                bitrate_kbps: bitrate,
+                encryption_key_hex: key,
+                is_preview: false,
+            }));
+        }
+
+        Ok(None)
     }
 
     async fn resolve_legacy_download_info(
@@ -734,7 +1273,8 @@ impl YandexMusicClient {
         track_id: &str,
         quality: AudioQuality,
     ) -> Result<ResolvedStream, ApiError> {
-        let path = format!("/tracks/{}/download-info", track_id);
+        let clean_id = clean_track_id(track_id);
+        let path = format!("/tracks/{}/download-info", clean_id);
         let val = self.get_json(&path, token).await?;
         let items = val
             .as_array()
@@ -743,7 +1283,6 @@ impl YandexMusicClient {
             return Err(ApiError::Parse("No download-info entries available".into()));
         }
 
-        // Choose best matching codec/bitrate entry
         let best = items
             .iter()
             .max_by_key(|item| {
@@ -790,10 +1329,11 @@ impl YandexMusicClient {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        // Do not send OAuth header to third-party/CDN storage host for XML download info
         let xml_resp = self
             .http
             .get(dl_info_url)
-            .headers(self.build_headers(token))
+            .header(header::USER_AGENT, DESKTOP_USER_AGENT)
             .send()
             .await?;
         let xml = xml_resp.text().await?;
@@ -827,11 +1367,13 @@ impl YandexMusicClient {
         let Some(tok) = token else {
             return Err(ApiError::AuthRequired);
         };
+        let clean_id = clean_track_id(track_id);
         let ts = Utc::now().timestamp();
-        let sign = sign_yandex_lyrics(track_id, ts).map_err(|e| ApiError::Parse(e.to_string()))?;
+        let sign =
+            sign_yandex_lyrics(clean_id, ts).map_err(|e| ApiError::Parse(e.to_string()))?;
         let path = format!(
             "/tracks/{}/lyrics?format=LRC&timeStamp={}&sign={}",
-            track_id,
+            clean_id,
             ts,
             urlencoding::encode(&sign)
         );
@@ -859,6 +1401,227 @@ impl YandexMusicClient {
             })
         }
     }
+}
+
+// =============================================================================
+// Parsers & Helpers
+// =============================================================================
+
+pub fn parse_device_code_json(raw: &str) -> Option<DeviceCodeSession> {
+    let val: Value = serde_json::from_str(raw.trim()).ok()?;
+    let device_code = val
+        .get("device_code")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 1024)?
+        .to_string();
+    let user_code = val
+        .get("user_code")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)?
+        .to_string();
+    let verification_url = val
+        .get("verification_url")
+        .or_else(|| val.get("verification_uri"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://"))
+        .unwrap_or("https://ya.ru/device")
+        .to_string();
+    let interval = val
+        .get("interval")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5)
+        .clamp(2, 30);
+    let expires_in = val
+        .get("expires_in")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(300)
+        .clamp(30, 1800);
+    Some(DeviceCodeSession {
+        device_code,
+        user_code,
+        verification_url,
+        interval,
+        expires_in,
+    })
+}
+
+pub fn classify_device_token_response(http_code: u16, raw_body: &str) -> DevicePollResult {
+    if http_code == 429 {
+        return DevicePollResult::SlowDown;
+    }
+    let parsed: Option<Value> = serde_json::from_str(raw_body.trim()).ok();
+    if (200..300).contains(&http_code) {
+        if let Some(tok) = parsed
+            .as_ref()
+            .and_then(|v| v.get("access_token"))
+            .and_then(|v| v.as_str())
+            .map(normalize_oauth_token)
+            .filter(|s| !s.is_empty())
+        {
+            return DevicePollResult::Authorized(tok);
+        }
+    }
+    if http_code >= 500 || parsed.is_none() {
+        return DevicePollResult::Error {
+            reason: "provider".to_string(),
+            status: 502,
+            message: "Яндекс временно недоступен. Попробуйте ещё раз.".to_string(),
+        };
+    }
+    let val = parsed.unwrap();
+    let err = val
+        .get("error")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let desc = val
+        .get("error_description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    match err.as_str() {
+        "authorization_pending" => DevicePollResult::Pending,
+        "slow_down" => DevicePollResult::SlowDown,
+        "expired_token" | "invalid_grant" | "code_expired" => {
+            DevicePollResult::Expired("Код больше не действует. Запросите новый.".to_string())
+        }
+        "access_denied" => DevicePollResult::Denied("Вход отменён в Яндексе.".to_string()),
+        "invalid_request" | "invalid_client" => DevicePollResult::Error {
+            reason: "rejected".to_string(),
+            status: 400,
+            message: if desc.is_empty() {
+                format!("Ошибка OAuth ({})", err)
+            } else {
+                desc
+            },
+        },
+        _ => {
+            if (200..300).contains(&http_code) {
+                DevicePollResult::Pending
+            } else {
+                DevicePollResult::Error {
+                    reason: "rejected".to_string(),
+                    status: 400,
+                    message: if desc.is_empty() {
+                        "Яндекс не подтвердил вход. Запросите новый код.".to_string()
+                    } else {
+                        desc
+                    },
+                }
+            }
+        }
+    }
+}
+
+pub fn parse_account_json(val: &Value) -> AccountInfo {
+    let result = val.get("result").unwrap_or(val);
+    let profile = result.get("account").unwrap_or(result);
+
+    let uid = profile
+        .get("uid")
+        .and_then(value_as_u64)
+        .or_else(|| result.get("uid").and_then(value_as_u64))
+        .filter(|&u| u > 0);
+
+    let field_str = |key: &str| -> Option<String> {
+        profile
+            .get(key)
+            .or_else(|| result.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+
+    let login = field_str("login");
+    let display_name = field_str("displayName")
+        .or_else(|| field_str("fullName"))
+        .or_else(|| field_str("publicName"))
+        .or_else(|| login.clone());
+    let email = field_str("defaultEmail");
+
+    let has_plus = result
+        .get("hasPlus")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || profile
+            .get("hasPlus")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || result
+            .pointer("/plus/hasPlus")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || result
+            .get("hasOptions")
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+
+    let avatar_url = field_str("avatarHash")
+        .or_else(|| field_str("defaultAvatarId"))
+        .map(|hash| format!("https://avatars.mds.yandex.net/get-yapic/{}/islands-200", hash));
+
+    AccountInfo {
+        authenticated: uid.is_some(),
+        uid,
+        login,
+        display_name,
+        email,
+        has_plus,
+        avatar_url,
+    }
+}
+
+fn parse_rotor_sequence(
+    val: &Value,
+    liked_ids: &HashSet<String>,
+    offline_ids: &HashSet<String>,
+) -> (Option<String>, Vec<Track>, bool) {
+    let batch_id = val
+        .get("batchId")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let mut tracks = Vec::new();
+    let mut raw_count = 0usize;
+    let mut promo_count = 0usize;
+
+    if let Some(seq) = val.get("sequence").and_then(|v| v.as_array()) {
+        for item in seq {
+            let tr_val = item.get("track").unwrap_or(item);
+            if let Some(mut tr) = parse_track(tr_val) {
+                raw_count += 1;
+                if is_promo_ban_track(&tr) {
+                    promo_count += 1;
+                    continue;
+                }
+                if !tr.available {
+                    continue;
+                }
+                let item_liked = item.get("liked").and_then(|v| v.as_bool());
+                tr.liked = item_liked.unwrap_or(false) || liked_ids.contains(&tr.id);
+                tr.offline = offline_ids.contains(&tr.id);
+                tracks.push(tr);
+            }
+        }
+    }
+
+    let promo_ban = raw_count > 0 && promo_count == raw_count;
+    (batch_id, tracks, promo_ban)
+}
+
+pub fn is_promo_ban_track(track: &Track) -> bool {
+    track.title.trim().eq_ignore_ascii_case("Промокод Upgrade")
+        || track.title.trim().to_lowercase() == "промокод upgrade"
+}
+
+fn clean_track_id(track_id: &str) -> &str {
+    track_id.split(':').next().unwrap_or(track_id).trim()
 }
 
 pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
@@ -918,11 +1681,28 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
 
 fn value_as_id(v: &Value) -> Option<String> {
     if let Some(s) = v.as_str() {
-        Some(s.to_string())
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
     } else if let Some(n) = v.as_u64() {
         Some(n.to_string())
     } else if let Some(n) = v.as_i64() {
         Some(n.to_string())
+    } else {
+        None
+    }
+}
+
+fn value_as_u64(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        Some(n)
+    } else if let Some(n) = v.as_i64() {
+        u64::try_from(n).ok()
+    } else if let Some(s) = v.as_str() {
+        s.trim().parse::<u64>().ok()
     } else {
         None
     }
@@ -1011,6 +1791,7 @@ pub fn parse_track(v: &Value) -> Option<Track> {
         .unwrap_or_default();
     let cover_uri = v
         .get("coverUri")
+        .or_else(|| v.get("ogImage"))
         .and_then(|x| x.as_str())
         .map(String::from)
         .or_else(|| albums.first().and_then(|a| a.cover_uri.clone()));
@@ -1092,4 +1873,120 @@ pub fn parse_playlist(v: &Value) -> Option<Playlist> {
         owner_name,
         tracks: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_oauth_token_variants() {
+        assert_eq!(normalize_oauth_token("  \"y0_AgAAAA123\" "), "y0_AgAAAA123");
+        assert_eq!(normalize_oauth_token("OAuth y0_AgAAAA123"), "y0_AgAAAA123");
+        assert_eq!(normalize_oauth_token("bearer y0_AgAAAA123"), "y0_AgAAAA123");
+        assert_eq!(
+            normalize_oauth_token(
+                "music-application://desktop/oauth#access_token=y0_AgAAAA_URL&token_type=bearer&expires_in=31536000"
+            ),
+            "y0_AgAAAA_URL"
+        );
+        assert_eq!(normalize_oauth_token(""), "");
+    }
+
+    #[test]
+    fn test_parse_device_code_json() {
+        let raw = r#"{
+            "device_code": "dab03b36fd224b5d8b71a9ba217371ad",
+            "expires_in": 300,
+            "interval": 5,
+            "user_code": "c2b6z45y",
+            "verification_url": "https://ya.ru/device"
+        }"#;
+        let parsed = parse_device_code_json(raw).expect("valid device payload");
+        assert_eq!(parsed.device_code, "dab03b36fd224b5d8b71a9ba217371ad");
+        assert_eq!(parsed.user_code, "c2b6z45y");
+        assert_eq!(parsed.verification_url, "https://ya.ru/device");
+        assert_eq!(parsed.interval, 5);
+        assert_eq!(parsed.expires_in, 300);
+
+        assert!(parse_device_code_json("").is_none());
+        assert!(parse_device_code_json(r#"{"device_code":"abc"}"#).is_none());
+    }
+
+    #[test]
+    fn test_classify_device_token_response() {
+        assert_eq!(
+            classify_device_token_response(400, r#"{"error":"authorization_pending"}"#),
+            DevicePollResult::Pending
+        );
+        assert_eq!(
+            classify_device_token_response(400, r#"{"error":"slow_down"}"#),
+            DevicePollResult::SlowDown
+        );
+        assert_eq!(
+            classify_device_token_response(429, ""),
+            DevicePollResult::SlowDown
+        );
+        assert!(matches!(
+            classify_device_token_response(400, r#"{"error":"expired_token"}"#),
+            DevicePollResult::Expired(_)
+        ));
+        assert!(matches!(
+            classify_device_token_response(400, r#"{"error":"access_denied"}"#),
+            DevicePollResult::Denied(_)
+        ));
+        assert_eq!(
+            classify_device_token_response(
+                200,
+                r#"{"token_type":"bearer","access_token":"y0_AgAAAAExampleToken"}"#
+            ),
+            DevicePollResult::Authorized("y0_AgAAAAExampleToken".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_account_json_string_and_int_uid() {
+        let about_str = serde_json::json!({
+            "uid": "123456789",
+            "login": "olegu621",
+            "publicName": "Oleg",
+            "hasPlus": true
+        });
+        let acc = parse_account_json(&about_str);
+        assert!(acc.authenticated);
+        assert_eq!(acc.uid, Some(123456789));
+        assert_eq!(acc.login.as_deref(), Some("olegu621"));
+        assert_eq!(acc.display_name.as_deref(), Some("Oleg"));
+        assert!(acc.has_plus);
+
+        let status_nested = serde_json::json!({
+            "account": {
+                "uid": 987654,
+                "login": "user2",
+                "displayName": "User Two"
+            },
+            "defaultEmail": "user2@yandex.ru",
+            "plus": { "hasPlus": false }
+        });
+        let acc2 = parse_account_json(&status_nested);
+        assert!(acc2.authenticated);
+        assert_eq!(acc2.uid, Some(987654));
+        assert_eq!(acc2.email.as_deref(), Some("user2@yandex.ru"));
+        assert!(!acc2.has_plus);
+    }
+
+    #[test]
+    fn test_rotor_promo_ban_detection() {
+        let val = serde_json::json!({
+            "batchId": "b1",
+            "sequence": [
+                { "track": { "id": "1", "title": "Промокод Upgrade", "available": true } }
+            ]
+        });
+        let (bid, tracks, promo_ban) =
+            parse_rotor_sequence(&val, &HashSet::new(), &HashSet::new());
+        assert_eq!(bid.as_deref(), Some("b1"));
+        assert!(tracks.is_empty());
+        assert!(promo_ban);
+    }
 }

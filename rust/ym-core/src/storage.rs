@@ -1,4 +1,4 @@
-use crate::models::{AppSettings, OfflineTrack};
+use crate::models::{AccountInfo, AppSettings, OfflineTrack};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::sync::RwLock;
@@ -6,6 +6,43 @@ use tokio::sync::RwLock;
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct AuthStore {
     oauth_token: Option<String>,
+    #[serde(default)]
+    account: Option<AccountInfo>,
+}
+
+/// Normalizes raw user/OAuth input into a bare Yandex OAuth access token.
+/// Mirrors OpenStation's `YandexMusicApi.normalizeOAuthToken`:
+/// - trims whitespace and surrounding quotes
+/// - extracts `access_token=...` from redirect URLs (e.g. `music-application://desktop/oauth#access_token=...`)
+/// - strips case-insensitive `OAuth ` / `Bearer ` prefixes
+pub fn normalize_oauth_token(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        return String::new();
+    }
+    if let Some(pos) = s.find("access_token=") {
+        let rest = &s[pos + "access_token=".len()..];
+        let end = rest
+            .find(|c: char| c == '&' || c == '#' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let extracted = &rest[..end];
+        s = urlencoding::decode(extracted)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| extracted.to_string())
+            .trim()
+            .to_string();
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("oauth ") {
+        s = s[6..].trim().to_string();
+    } else if lower.starts_with("bearer ") {
+        s = s[7..].trim().to_string();
+    }
+    s.trim_matches(|c| c == '"' || c == '\'').trim().to_string()
 }
 
 pub struct AppStorage {
@@ -14,6 +51,7 @@ pub struct AppStorage {
     pub cover_cache_dir: PathBuf,
     pub stream_cache_dir: PathBuf,
     token: RwLock<Option<String>>,
+    cached_account: RwLock<AccountInfo>,
     settings: RwLock<AppSettings>,
     offline_tracks: RwLock<Vec<OfflineTrack>>,
     search_history: RwLock<Vec<String>>,
@@ -28,8 +66,17 @@ impl AppStorage {
         let _ = std::fs::create_dir_all(&cover_cache_dir);
         let _ = std::fs::create_dir_all(&stream_cache_dir);
 
-        let token = Self::read_json::<AuthStore>(&data_dir.join("auth.json"))
-            .and_then(|a| a.oauth_token);
+        let auth_store = Self::read_json::<AuthStore>(&data_dir.join("auth.json"))
+            .unwrap_or_default();
+        let token = auth_store
+            .oauth_token
+            .map(|t| normalize_oauth_token(&t))
+            .filter(|t| !t.is_empty());
+        let cached_account = if token.is_some() {
+            auth_store.account.unwrap_or_default()
+        } else {
+            AccountInfo::default()
+        };
         let settings = Self::read_json::<AppSettings>(&data_dir.join("settings.json"))
             .unwrap_or_default();
         let mut offline_tracks =
@@ -48,6 +95,7 @@ impl AppStorage {
             cover_cache_dir,
             stream_cache_dir,
             token: RwLock::new(token),
+            cached_account: RwLock::new(cached_account),
             settings: RwLock::new(settings),
             offline_tracks: RwLock::new(offline_tracks),
             search_history: RwLock::new(search_history),
@@ -72,17 +120,48 @@ impl AppStorage {
         self.token.read().await.clone()
     }
 
-    pub async fn set_token(&self, token: Option<String>) {
+    pub async fn get_cached_account(&self) -> AccountInfo {
+        self.cached_account.read().await.clone()
+    }
+
+    pub fn get_cached_account_blocking(&self) -> AccountInfo {
+        self.cached_account
+            .try_read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub async fn set_auth(&self, token: Option<String>, account: Option<AccountInfo>) {
         let cleaned = token
-            .map(|t| t.trim().trim_start_matches("OAuth ").trim().to_string())
+            .map(|t| normalize_oauth_token(&t))
             .filter(|t| !t.is_empty());
+        let stored_account = if cleaned.is_some() {
+            account.unwrap_or_default()
+        } else {
+            AccountInfo::default()
+        };
         *self.token.write().await = cleaned.clone();
+        *self.cached_account.write().await = stored_account.clone();
         Self::write_json(
             &self.data_dir.join("auth.json"),
             &AuthStore {
                 oauth_token: cleaned,
+                account: if stored_account.authenticated {
+                    Some(stored_account)
+                } else {
+                    None
+                },
             },
         );
+    }
+
+    pub async fn set_token(&self, token: Option<String>) {
+        let cur_acc = if token.is_some() {
+            Some(self.cached_account.read().await.clone())
+        } else {
+            None
+        };
+        self.set_auth(token, cur_acc).await;
     }
 
     pub async fn get_settings(&self) -> AppSettings {

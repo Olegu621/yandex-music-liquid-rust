@@ -2,6 +2,8 @@ package ru.olegu621.yandexmusic
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -209,13 +211,40 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
         @JavascriptInterface
         fun openOAuthLogin() {
             runOnUiThread {
-                OAuthLoginDialog(this@MainActivity) { token ->
-                    val safeTok = token.replace("\\", "\\\\").replace("'", "\\'")
-                    webView.evaluateJavascript(
-                        "window.__onOAuthComplete && window.__onOAuthComplete('$safeTok');",
-                        null
-                    )
-                }.show()
+                OAuthLoginDialog(
+                    context = this@MainActivity,
+                    onTokenCaptured = { token ->
+                        val safeTok = token.replace("\\", "\\\\").replace("'", "\\'")
+                        webView.evaluateJavascript(
+                            "window.__onOAuthComplete && window.__onOAuthComplete('$safeTok');",
+                            null
+                        )
+                    },
+                    onSwitchToDeviceCode = {
+                        webView.evaluateJavascript(
+                            "window.__openDeviceAuth && window.__openDeviceAuth();",
+                            null
+                        )
+                    }
+                ).show()
+            }
+        }
+
+        @JavascriptInterface
+        fun clearOAuthCookies() {
+            runOnUiThread {
+                OAuthLoginDialog.clearYandexCookies()
+            }
+        }
+
+        @JavascriptInterface
+        fun copyToClipboard(text: String) {
+            runOnUiThread {
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("YandexMusic", text))
+                } catch (_: Throwable) {
+                }
             }
         }
 

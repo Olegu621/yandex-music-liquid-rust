@@ -45,10 +45,13 @@ pub async fn download_track_offline(
             e.to_string()
         })?;
 
-    let ext = if resolved.codec.contains("flac") {
-        "flac"
-    } else if resolved.codec.contains("mp4") || resolved.codec.contains("aac") {
+    let codec_low = resolved.codec.to_ascii_lowercase();
+    let ext = if codec_low.contains("mp4") {
         "m4a"
+    } else if codec_low.contains("flac") {
+        "flac"
+    } else if codec_low.contains("aac") {
+        "aac"
     } else {
         "mp3"
     };

@@ -1,13 +1,39 @@
 /* =========================================================================
    Яндекс Музыка (Rust by Olegu621)
-   1) Procedural SDF Edge-Refraction & Full-Dome Optical Displacement Maps
+   1) Physical Snell's Law (n1*sin(θi) = n2*sin(θt)) SDF & Dome Refraction Maps
    2) Auto-Cycling «Моя волна» Glowing Plasma Ring Canvas
    3) Subtle Drifting Player Bokeh Stardust Canvas
    ========================================================================= */
 (function () {
   "use strict";
 
-  // 1. Procedural Rounded-Rectangle SDF Edge-Refraction Displacement Map
+  // Refractive index of optical crown glass (air n1 = 1.0 -> glass n2 = 1.52)
+  const GLASS_IOR = 1.52;
+  const ETA = 1.0 / GLASS_IOR;
+
+  // Exact Snell's Law deflection tan(θi - θt) for an orthographic view ray
+  // hitting a glass surface whose outward normal tilts at angle θi (sinTi, cosTi).
+  function snellDeflectionTan(sinTi, cosTi) {
+    const sinTt = ETA * sinTi;
+    const cosTt = Math.sqrt(Math.max(0, 1 - sinTt * sinTt));
+    const num = sinTi * cosTt - cosTi * sinTt;
+    const den = Math.max(1e-5, cosTi * cosTt + sinTi * sinTt);
+    return num / den;
+  }
+
+  // Rounded-rectangle signed distance function (negative inside, 0 on border)
+  function roundedRectSdf(px, py, hx, hy, radiusPx) {
+    const qx = Math.abs(px) - hx;
+    const qy = Math.abs(py) - hy;
+    const outX = Math.max(qx, 0);
+    const outY = Math.max(qy, 0);
+    return Math.hypot(outX, outY) + Math.min(Math.max(qx, qy), 0) - radiusPx;
+  }
+
+  // 1. Physical Snell's Law Edge-Refraction Displacement Map (Convex Toroidal Glass Bezel)
+  // Cross-section profile h(u) = H * sqrt(1 - (1 - u)^2) over bezel width u in [0, 1]:
+  // - True convex cylindrical/toroidal glass edge with n1 = 1.0 (air) -> n2 = 1.52 (glass)
+  // - Strong nonlinear Snell deflection tan(θi - θt) along the rim, smoothly reaching 0 at u = 1
   function buildSdfDisplacementMap(width, height, radiusPx, bevelPx) {
     const c = document.createElement("canvas");
     c.width = width;
@@ -18,34 +44,64 @@
 
     const hx = width * 0.5 - radiusPx;
     const hy = height * 0.5 - radiusPx;
+    const bezelHeight = bevelPx * 0.88;
+    const slabThickness = bevelPx * 0.60;
 
+    // Precompute exact 1D Snell's Law radial displacement table along u in [0, 1]
+    const SAMPLES = 256;
+    const dispLut = new Float32Array(SAMPLES + 1);
+    let maxDisp = 1e-6;
+    for (let i = 0; i <= SAMPLES; i++) {
+      // Avoid vertical-tangent singularity at exact rim (u = 0) while preserving steep rim refraction
+      const u = Math.max(0.04, i / SAMPLES);
+      const oneMinusU = 1 - u;
+      const hNorm = Math.sqrt(Math.max(1e-6, 1 - oneMinusU * oneMinusU));
+      // Exact derivative of quarter-circle bezel: dh/du = (1 - u) / sqrt(1 - (1 - u)^2)
+      const dhDu = oneMinusU / hNorm;
+      const slope = (bezelHeight / bevelPx) * dhDu;
+      const invHyp = 1 / Math.hypot(1, slope);
+      const sinTi = slope * invHyp;
+      const cosTi = invHyp;
+      const rayPathZ = slabThickness + bezelHeight * hNorm;
+      const disp = rayPathZ * snellDeflectionTan(sinTi, cosTi);
+      dispLut[i] = disp;
+      if (disp > maxDisp) maxDisp = disp;
+    }
+    for (let i = 0; i <= SAMPLES; i++) {
+      dispLut[i] /= maxDisp;
+    }
+    dispLut[SAMPLES] = 0;
+
+    const eps = 0.75;
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
         const px = x + 0.5 - width * 0.5;
         const py = y + 0.5 - height * 0.5;
-        const qx = Math.abs(px) - hx;
-        const qy = Math.abs(py) - hy;
-
-        const outX = Math.max(qx, 0);
-        const outY = Math.max(qy, 0);
-        const outside = Math.hypot(outX, outY);
-        const inside = Math.min(Math.max(qx, qy), 0);
-        const sdf = outside + inside - radiusPx;
-
+        const sdf = roundedRectSdf(px, py, hx, hy, radiusPx);
         const distFromEdge = Math.max(0, -sdf);
-        let nx = 0, ny = 0, mag = 0;
+
+        let nx = 0;
+        let ny = 0;
+        let mag = 0;
 
         if (distFromEdge < bevelPx) {
-          const t = 1 - distFromEdge / bevelPx;
-          mag = t * t * (3 - 2 * t);
-          if (qx > 0 || qy > 0) {
-            const len = Math.max(outside, 1e-4);
-            nx = (outX / len) * Math.sign(px);
-            ny = (outY / len) * Math.sign(py);
-          } else if (qx > qy) {
-            nx = Math.sign(px);
-          } else {
-            ny = Math.sign(py);
+          const u = distFromEdge / bevelPx;
+          const pos = u * SAMPLES;
+          const i0 = Math.min(SAMPLES - 1, pos | 0);
+          const frac = pos - i0;
+          mag = dispLut[i0] + (dispLut[i0 + 1] - dispLut[i0]) * frac;
+
+          // Smooth central-difference gradient of SDF (eliminates 45-deg corner seams)
+          const gx =
+            roundedRectSdf(px + eps, py, hx, hy, radiusPx) -
+            roundedRectSdf(px - eps, py, hx, hy, radiusPx);
+          const gy =
+            roundedRectSdf(px, py + eps, hx, hy, radiusPx) -
+            roundedRectSdf(px, py - eps, hx, hy, radiusPx);
+          const glen = Math.hypot(gx, gy);
+          if (glen > 1e-5) {
+            nx = gx / glen;
+            ny = gy / glen;
           }
         }
 
@@ -60,7 +116,8 @@
     return c.toDataURL("image/png");
   }
 
-  // 2. Full-Surface Spherical Convex Dome Lens Map (for Play/Pause & Prev/Next buttons)
+  // 2. Physical Snell's Law Spherical Convex Dome Lens Map (Play/Pause & Prev/Next buttons)
+  // Spherical cap with rim incidence sin(θi) = k * r, refracted through crown glass (n = 1.52).
   function buildDomeDisplacementMap(size) {
     const c = document.createElement("canvas");
     c.width = size;
@@ -70,18 +127,42 @@
     const d = img.data;
     const half = size * 0.5;
 
+    const k = 0.90; // Spherical cap curvature (rim angle θi ≈ 64.2°)
+    const baseZ = 0.62;
+    const rimCos = Math.sqrt(1 - k * k);
+
+    function domeDisp(r) {
+      const sinTi = k * r;
+      const cosTi = Math.sqrt(Math.max(1e-5, 1 - sinTi * sinTi));
+      const domeH = (cosTi - rimCos) / k;
+      return (baseZ + domeH) * snellDeflectionTan(sinTi, cosTi);
+    }
+
+    // Normalize by true peak Snell displacement across r in [0, 1]
+    let maxDisp = 1e-6;
+    for (let i = 1; i <= 256; i++) {
+      const v = domeDisp(i / 256);
+      if (v > maxDisp) maxDisp = v;
+    }
+
     for (let y = 0; y < size; y++) {
       for (let x = 0; x < size; x++) {
         const u = (x + 0.5 - half) / half;
         const v = (y + 0.5 - half) / half;
-        const dist = Math.min(1, Math.hypot(u, v));
-        const bend = Math.sin(dist * Math.PI * 0.5) * (0.45 + 0.55 * dist);
-        const len = Math.max(dist, 1e-4);
-        const nx = (u / len) * bend;
-        const ny = (v / len) * bend;
+        const rawR = Math.hypot(u, v);
+        const r = Math.min(1, rawR);
+
+        let rx = 0;
+        let ry = 0;
+        if (rawR > 1e-5) {
+          const mag = domeDisp(r) / maxDisp;
+          rx = (u / rawR) * mag;
+          ry = (v / rawR) * mag;
+        }
+
         const idx = (y * size + x) * 4;
-        d[idx] = Math.max(0, Math.min(255, Math.round(128 - nx * 126)));
-        d[idx + 1] = Math.max(0, Math.min(255, Math.round(128 - ny * 126)));
+        d[idx] = Math.max(0, Math.min(255, Math.round(128 - rx * 126)));
+        d[idx + 1] = Math.max(0, Math.min(255, Math.round(128 - ry * 126)));
         d[idx + 2] = 128;
         d[idx + 3] = 255;
       }
