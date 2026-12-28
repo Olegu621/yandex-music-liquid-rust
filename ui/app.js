@@ -1370,17 +1370,17 @@
     } else {
       mini.classList.remove("hidden");
     }
-    $("mini-cover").src = coverUrl(tr.coverUri, "100x100");
+    $("mini-cover").src = coverUrl(tr.coverUri, "200x200");
     $("mini-title").textContent = tr.title;
     $("mini-artist").textContent = artistNames(tr);
-    $("fp-cover-img").src = coverUrl(tr.coverUri, "600x600");
+    $("fp-cover-img").src = coverUrl(tr.coverUri, "1000x1000");
     $("fp-title").textContent = tr.title;
     $("fp-artist").textContent = artistNames(tr);
     $("fp-source-title").textContent = state.sourceTitle || "Моя волна";
     $("fp-source-sub").textContent = `Трек ${state.queueIndex + 1} из ${Math.max(1, state.queue.length)}`;
     $("pmenu-title").textContent = tr.title;
     $("pmenu-artist-sub").textContent = artistNames(tr);
-    $("pmenu-cover").src = coverUrl(tr.coverUri, "100x100");
+    $("pmenu-cover").src = coverUrl(tr.coverUri, "200x200");
 
     if (trackChanged) {
       triggerAnim(document.querySelector(".mini-meta"), "swap");
@@ -1640,7 +1640,7 @@
     haptic("tick");
     state.contextTrack = track;
     state.contextPlaylistInfo = playlistInfo;
-    $("tmenu-cover").src = coverUrl(track.coverUri, "100x100");
+    $("tmenu-cover").src = coverUrl(track.coverUri, "200x200");
     $("tmenu-title").textContent = track.title || "Трек";
     $("tmenu-artist-sub").textContent = artistNames(track);
     const hasArt = !!track.artists?.[0]?.id;
@@ -1726,7 +1726,7 @@
       <div${staggerAttr} data-idx="${idx}" data-tid="${esc(t.id)}">
         ${showRank ? `<span class="track-rank">${t.chartPosition || idx + 1}</span>` : ""}
         <div class="track-thumb-wrap">
-          <img class="track-thumb" loading="lazy" decoding="async" src="${coverUrl(t.coverUri, "100x100")}" alt="" />
+          <img class="track-thumb" loading="lazy" decoding="async" src="${coverUrl(t.coverUri, "200x200")}" alt="" />
           ${playing ? '<div class="eq-bars"><i></i><i></i><i></i></div>' : ""}
         </div>
         <div class="track-info">
@@ -1953,7 +1953,7 @@
       <div class="lg artist-card${i < 9 ? " stagger-in" : ""}"${i < 9 ? ` style="--stagger-i:${i}"` : ""} data-aidx="${i}">
         <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
         <div class="lg-body artist-card-body">
-          <img loading="lazy" decoding="async" src="${coverUrl(a.coverUri, "200x200")}" alt="" />
+          <img loading="lazy" decoding="async" src="${coverUrl(a.coverUri, "400x400")}" alt="" />
           <div class="album-title">${esc(a.name)}</div>
         </div>
       </div>`).join("");
@@ -2027,7 +2027,7 @@
     $("detail-nav-title").textContent = album.title;
     $("detail-content").innerHTML = `
       <div class="detail-hero">
-        <img src="${coverUrl(album.coverUri, "600x600")}" alt="" />
+        <img src="${coverUrl(album.coverUri, "1000x1000")}" alt="" />
         <h2>${esc(album.title)}</h2>
         <p>${esc((album.artists || []).map((a) => a.name).join(", "))}${album.year ? " · " + album.year : ""}</p>
         <div class="btn-row" style="width:100%;max-width:340px">
@@ -2072,7 +2072,7 @@
     $("detail-nav-title").textContent = artist.name;
     $("detail-content").innerHTML = `
       <div class="detail-hero">
-        <img class="round" src="${coverUrl(artist.coverUri, "600x600")}" alt="" />
+        <img class="round" src="${coverUrl(artist.coverUri, "1000x1000")}" alt="" />
         <h2>${esc(artist.name)}</h2>
         <p>${esc((artist.genres || []).slice(0, 3).join(" · "))}</p>
         <div class="btn-row" style="width:100%;max-width:340px">
@@ -2119,7 +2119,7 @@
     $("detail-nav-title").textContent = pl.title;
     $("detail-content").innerHTML = `
       <div class="detail-hero">
-        <img src="${coverUrl(pl.coverUri, "600x600")}" alt="" />
+        <img src="${coverUrl(pl.coverUri, "1000x1000")}" alt="" />
         <h2>${esc(pl.title)}</h2>
         <p>${esc(pl.description || `${pl.trackCount || (pl.tracks || []).length} треков`)}</p>
         <div class="btn-row" style="width:100%;max-width:340px">
@@ -2272,7 +2272,6 @@
       $("set-acc-name").textContent = acc.displayName || acc.login || "Пользователь";
       $("set-acc-sub").textContent = acc.email || `UID ${acc.uid}`;
       $("set-plus-badge").classList.toggle("hidden", !acc.hasPlus);
-      $("set-nonplus-note").classList.toggle("hidden", !!acc.hasPlus);
       $("set-guest-btns").classList.add("hidden");
       $("set-auth-extra").classList.remove("hidden");
       $("col-auth-card").classList.add("hidden");
@@ -2282,7 +2281,6 @@
       $("set-acc-name").textContent = "Гостевой режим";
       $("set-acc-sub").textContent = "Чарты и 30-сек. превью";
       $("set-plus-badge").classList.add("hidden");
-      $("set-nonplus-note").classList.add("hidden");
       $("set-guest-btns").classList.remove("hidden");
       $("set-auth-extra").classList.add("hidden");
       $("col-auth-card").classList.remove("hidden");
@@ -2306,11 +2304,12 @@
     if (res.ok && res.data) renderCacheStats(res.data);
 
     const diagEl = $("diag-box");
-    const perf = window.LiquidOptics?.getPerfStats?.() || { fps: 0, avgMs: 0, p95Ms: 0, jankCount: 0, activeTier: 2, mode: "auto" };
+    const perf = window.LiquidOptics?.getPerfStats?.() || { fps: 0, avgMs: 0, p95Ms: 0, jankCount: 0, activeTier: 2, mode: "auto", renderer: "WebGL", vibeRes: "" };
     const tierLbl = perf.activeTier === 2 ? "Макс" : perf.activeTier === 1 ? "Лайт" : "Эко";
+    const renLbl = perf.renderer ? `${perf.renderer}${perf.vibeRes ? " " + perf.vibeRes : ""}` : "";
     const perfLine = perf.fps
-      ? `Рендер: ${perf.fps} FPS (avg ${perf.avgMs} мс · p95 ${perf.p95Ms} мс · jank ${perf.jankCount}) · ${tierLbl}`
-      : `Графика: ${tierLbl} (${perf.mode})`;
+      ? `Рендер: ${perf.fps} FPS (avg ${perf.avgMs} мс · p95 ${perf.p95Ms} мс · jank ${perf.jankCount}) · ${tierLbl}${renLbl ? " · " + renLbl : ""}`
+      : `Графика: ${tierLbl} (${perf.mode})${renLbl ? " · " + renLbl : ""}`;
     const errLine = recentErrors.length ? `Ошибки JS: ${recentErrors.length} (${recentErrors[recentErrors.length - 1]})` : "Ошибки JS: 0";
 
     if (isAndroidNative() && window.AndroidBridge.getDeviceDiagnostics) {
@@ -2324,7 +2323,7 @@
           ? "Работа в фоне: без ограничений ✓"
           : "Работа в фоне (батарея) — настроить";
         lastDiagPlainText =
-          `Яндекс Музыка Rust v1.0.3\n` +
+          `Яндекс Музыка Rust v1.0.4\n` +
           `Устройство: ${d.model} · Android ${d.androidVer}\n` +
           `Экран: ${d.refreshHz || 60} Гц · ${perfLine}\n` +
           `ОЗУ свободно: ${fmtStorageMb(d.ramAvailMb)} / ${fmtStorageMb(d.ramTotalMb)} · Сеть: ${d.network}\n` +
@@ -2339,7 +2338,7 @@
       } catch {}
     }
     $("row-battery-opt").classList.add("hidden");
-    lastDiagPlainText = `Яндекс Музыка Rust v1.0.3 · Web / Desktop\nСеть: ${getNetType()} · ${perfLine}\n${errLine}`;
+    lastDiagPlainText = `Яндекс Музыка Rust v1.0.4 · Web / Desktop\nСеть: ${getNetType()} · ${perfLine}\n${errLine}`;
     diagEl.innerHTML = `Режим: Web / Desktop · Сеть: ${esc(getNetType())}<br>${esc(perfLine)}<br>${esc(errLine)}`;
   }
 
@@ -3091,7 +3090,7 @@
         springRaf = 0;
         if (!dragging) return;
         const dx = targetX - curX;
-        curX += dx * 0.36;
+        curX += dx * 0.44;
         const vel = Math.abs(dx);
         const sx = 1.03 + Math.min(0.14, vel * 0.008);
         const sy = 1.02 - Math.min(0.06, vel * 0.003);
@@ -3143,6 +3142,9 @@
         dockGrid.classList.remove("lens-dragging");
 
         if (commit && chosenBtn?.dataset.tab) {
+          if (document.activeElement && document.activeElement !== chosenBtn) {
+            try { document.activeElement.blur(); } catch {}
+          }
           if (chosenBtn.dataset.tab !== state.tab) {
             switchTab(chosenBtn.dataset.tab);
           } else {

@@ -113,14 +113,16 @@ html, body {
   pointer-events: none;
 }
 
-/* Full Snell's Law refraction + backdrop blur on floating hero glass surfaces */
+/* Full Snell's Law refraction + optical silk pre-blur eliminates jagged text aliasing behind glass */
 .lg > .lg-lens {
   z-index: 0;
-  backdrop-filter: blur(var(--g-blur)) saturate(155%) brightness(var(--g-bright));
-  -webkit-backdrop-filter: blur(var(--g-blur)) saturate(155%) brightness(var(--g-bright));
+  backdrop-filter: blur(calc(var(--g-blur) + 3px)) saturate(165%) brightness(var(--g-bright));
+  -webkit-backdrop-filter: blur(calc(var(--g-blur) + 3px)) saturate(165%) brightness(var(--g-bright));
   filter: url(#lg-sdf-card);
 }
 .lg.lg-pill > .lg-lens {
+  backdrop-filter: blur(calc(var(--g-blur) + 4px)) saturate(168%) brightness(var(--g-bright));
+  -webkit-backdrop-filter: blur(calc(var(--g-blur) + 4px)) saturate(168%) brightness(var(--g-bright));
   filter: url(#lg-sdf-pill);
 }
 
@@ -1052,8 +1054,8 @@ body.is-paused .eq-bars i { animation-play-state: paused; transform: scaleY(0.32
   inset: 0;
   border-radius: inherit;
   overflow: hidden;
-  backdrop-filter: blur(1.4px) saturate(195%) brightness(1.16);
-  -webkit-backdrop-filter: blur(1.4px) saturate(195%) brightness(1.16);
+  backdrop-filter: blur(2.2px) saturate(195%) brightness(1.16);
+  -webkit-backdrop-filter: blur(2.2px) saturate(195%) brightness(1.16);
   filter: url(#lg-sdf-pill);
   background: radial-gradient(
     ellipse at 50% 24%,
@@ -1135,6 +1137,16 @@ body.eco-mode .dock-drag-lens .ddl-lens {
   pointer-events: none;
   transition: background 0.6s ease;
 }
+/* Micro-dither film eliminates 8-bit OLED gradient banding in fullscreen player */
+.fp-atmosphere::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  opacity: 0.028;
+  pointer-events: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='64' height='64' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+body.eco-mode .fp-atmosphere::after { display: none; }
 
 #fp-bokeh-canvas {
   position: absolute;

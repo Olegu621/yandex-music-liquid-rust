@@ -1,5 +1,6 @@
 package ru.olegu621.yandexmusic
 
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -1101,20 +1102,33 @@ class AudioPlaybackService : Service() {
         loadArtworkAsync(coverUrl, gen)
     }
 
+    private fun isLowRamDevice(): Boolean {
+        return try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val mi = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(mi)
+            mi.totalMem in 1L..3_400_000_000L
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun loadArtworkAsync(coverUrl: String, gen: Long) {
         if (coverUrl.isEmpty()) return
+        val lowRam = isLowRamDevice()
+        val targetPx = if (lowRam) 256 else 384
         ioExecutor.execute {
             val bmp = try {
                 val bytes = URL(coverUrl).openStream().use { it.readBytes() }
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
                 var sample = 1
-                while (bounds.outWidth / sample > 256 && bounds.outHeight / sample > 256) {
+                while (bounds.outWidth / sample > targetPx && bounds.outHeight / sample > targetPx) {
                     sample *= 2
                 }
                 val opts = BitmapFactory.Options().apply {
                     inSampleSize = sample
-                    inPreferredConfig = Bitmap.Config.RGB_565
+                    inPreferredConfig = if (lowRam) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
                 }
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             } catch (_: Exception) {

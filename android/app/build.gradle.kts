@@ -11,8 +11,8 @@ android {
         applicationId = "ru.olegu621.yandexmusic"
         minSdk = 26
         targetSdk = 34
-        versionCode = 103
-        versionName = "1.0.3-rust"
+        versionCode = 104
+        versionName = "1.0.4-rust"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
