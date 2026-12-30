@@ -7,7 +7,7 @@ edition.workspace = true
 # Async runtime & local HTTP/WebSocket server
 tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "sync", "fs", "io-util", "time", "net"] }
 axum = { version = "0.7", features = ["ws", "json", "macros"] }
-tower-http = { version = "0.6", features = ["cors"] }
+rand = "0.8"
 futures-util = "0.3"
 bytes = "1.9"
 

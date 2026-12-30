@@ -21,7 +21,8 @@ const VIBE_FROM: &str = "web-home-rup_main-radio-personal";
 /// Official Yandex Music Desktop (YandexMusicMod-XLam / OpenStation) OAuth client ID.
 pub const OAUTH_DESKTOP_CLIENT_ID: &str = "97fe03033fa34407ac9bcf91d5afed5b";
 pub const OAUTH_REDIRECT_PREFIX: &str = "music-application://desktop/oauth";
-pub const OAUTH_AUTHORIZE_URL: &str = "https://oauth.yandex.ru/authorize?response_type=token&display=popup\
+pub const OAUTH_AUTHORIZE_URL: &str =
+    "https://oauth.yandex.ru/authorize?response_type=token&display=popup\
     &scope=music%3Acontent&scope=music%3Aread&scope=music%3Awrite\
     &client_id=97fe03033fa34407ac9bcf91d5afed5b\
     &redirect_uri=music-application%3A%2F%2Fdesktop%2Foauth\
@@ -56,7 +57,10 @@ pub enum ApiError {
 
 impl ApiError {
     pub fn is_auth_rejected(&self) -> bool {
-        matches!(self, ApiError::Status(401 | 403, _) | ApiError::AuthRequired)
+        matches!(
+            self,
+            ApiError::Status(401 | 403, _) | ApiError::AuthRequired
+        )
     }
 }
 
@@ -80,6 +84,21 @@ pub struct YandexMusicClient {
     clean_cover_cache: RwLock<HashMap<String, String>>,
 }
 
+impl Default for YandexMusicClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+pub struct VibeOptions<'a> {
+    pub mood: &'a str,
+    pub energy: &'a str,
+    pub diversity: &'a str,
+    pub language: &'a str,
+    pub activity: &'a str,
+    pub seed_override: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub queue_last_id: Option<&'a str>,
+}
 impl YandexMusicClient {
     pub fn new() -> Self {
         let http = Client::builder()
@@ -252,7 +271,9 @@ impl YandexMusicClient {
     // OpenStation Device Code OAuth (`https://ya.ru/device`)
     // =========================================================================
 
-    pub async fn request_device_code(&self) -> Result<DeviceCodeSession, (u16, &'static str, String)> {
+    pub async fn request_device_code(
+        &self,
+    ) -> Result<DeviceCodeSession, (u16, &'static str, String)> {
         let body = format!(
             "client_id={}&scope={}",
             urlencoding::encode(OAUTH_DEVICE_CLIENT_ID),
@@ -274,7 +295,8 @@ impl YandexMusicClient {
                 (
                     502,
                     "network",
-                    "Не удалось связаться с Яндексом. Проверьте подключение к интернету.".to_string(),
+                    "Не удалось связаться с Яндексом. Проверьте подключение к интернету."
+                        .to_string(),
                 )
             })?;
 
@@ -367,13 +389,7 @@ impl YandexMusicClient {
                 let status_val = self
                     .get_json("/account/status", Some(&tok))
                     .await
-                    .map_err(|e2| {
-                        if e2.is_auth_rejected() {
-                            e2
-                        } else {
-                            first_err
-                        }
-                    })?;
+                    .map_err(|e2| if e2.is_auth_rejected() { e2 } else { first_err })?;
                 parse_account_json(&status_val)
             }
         };
@@ -433,7 +449,7 @@ impl YandexMusicClient {
             let mut seen = HashSet::new();
             for tr in tracks.iter_mut() {
                 let clean_id = clean_track_id(&tr.id);
-                if clean_id.is_empty() {
+                if clean_id.is_empty() || tr.cover_uri.is_some() {
                     continue;
                 }
                 if let Some(clean_cover) = cache.get(clean_id) {
@@ -463,12 +479,7 @@ impl YandexMusicClient {
                     for item in arr {
                         if let Some(id) = item.get("id").and_then(value_as_id) {
                             let clean_id = clean_track_id(&id).to_string();
-                            let cover = item
-                                .get("coverUri")
-                                .or_else(|| item.get("ogImage"))
-                                .or_else(|| item.pointer("/albums/0/coverUri"))
-                                .and_then(|v| v.as_str())
-                                .map(String::from);
+                            let cover = track_cover(item);
                             if let Some(c) = cover {
                                 if !c.is_empty() {
                                     fetched.insert(clean_id, c);
@@ -557,7 +568,7 @@ impl YandexMusicClient {
             .map(|arr| {
                 arr.iter()
                     .take(limit.clamp(1, 50))
-                    .filter_map(|v| value_as_id(v))
+                    .filter_map(value_as_id)
                     .collect()
             })
             .unwrap_or_default();
@@ -614,17 +625,20 @@ impl YandexMusicClient {
     pub async fn get_my_vibe(
         &self,
         token: Option<&str>,
-        mood: &str,
-        energy: &str,
-        diversity: &str,
-        language: &str,
-        activity: &str,
-        seed_override: Option<&str>,
-        session_id: Option<&str>,
-        queue_last_id: Option<&str>,
+        options: VibeOptions<'_>,
         liked_ids: &HashSet<String>,
         offline_ids: &HashSet<String>,
     ) -> Result<VibeBatch, ApiError> {
+        let VibeOptions {
+            mood,
+            energy,
+            diversity,
+            language,
+            activity,
+            seed_override,
+            session_id,
+            queue_last_id,
+        } = options;
         let primary_seed = seed_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -707,7 +721,14 @@ impl YandexMusicClient {
                 if !tracks.is_empty() {
                     if let Some(ref sid) = radio_sid {
                         let _ = self
-                            .send_vibe_feedback(Some(tok), Some(sid), None, "radioStarted", None, 0.0)
+                            .send_vibe_feedback(
+                                Some(tok),
+                                Some(sid),
+                                None,
+                                "radioStarted",
+                                None,
+                                0.0,
+                            )
                             .await;
                     }
                     return Ok(VibeBatch {
@@ -798,14 +819,16 @@ impl YandexMusicClient {
         if let Ok(batch) = self
             .get_my_vibe(
                 token,
-                "all",
-                "all",
-                "default",
-                "all",
-                "all",
-                Some(&seed),
-                None,
-                None,
+                VibeOptions {
+                    mood: "all",
+                    energy: "all",
+                    diversity: "default",
+                    language: "all",
+                    activity: "all",
+                    seed_override: Some(&seed),
+                    session_id: None,
+                    queue_last_id: None,
+                },
                 liked_ids,
                 offline_ids,
             )
@@ -1064,10 +1087,7 @@ impl YandexMusicClient {
     ) -> Result<ArtistDetail, ApiError> {
         let path = format!("/artists/{}/brief-info", artist_id);
         let val = self.get_json(&path, token).await?;
-        let artist = val
-            .get("artist")
-            .and_then(parse_artist)
-            .unwrap_or_default();
+        let artist = val.get("artist").and_then(parse_artist).unwrap_or_default();
 
         let mut popular_tracks = Vec::new();
         if let Some(arr) = val.get("popularTracks").and_then(|v| v.as_array()) {
@@ -1466,9 +1486,14 @@ impl YandexMusicClient {
             "private"
         };
         let val = self
-            .post_form(&path, &[("title", title.trim()), ("visibility", vis)], Some(token))
+            .post_form(
+                &path,
+                &[("title", title.trim()), ("visibility", vis)],
+                Some(token),
+            )
             .await?;
-        parse_playlist(&val).ok_or_else(|| ApiError::Parse("Failed to parse created playlist".into()))
+        parse_playlist(&val)
+            .ok_or_else(|| ApiError::Parse("Failed to parse created playlist".into()))
     }
 
     pub async fn rename_playlist(
@@ -1478,19 +1503,19 @@ impl YandexMusicClient {
         kind: &str,
         title: &str,
     ) -> Result<Playlist, ApiError> {
-        let path = format!("/users/{}/playlists/{}/name", uid, urlencoding::encode(kind));
+        let path = format!(
+            "/users/{}/playlists/{}/name",
+            uid,
+            urlencoding::encode(kind)
+        );
         let val = self
             .post_form(&path, &[("value", title.trim())], Some(token))
             .await?;
-        parse_playlist(&val).ok_or_else(|| ApiError::Parse("Failed to parse renamed playlist".into()))
+        parse_playlist(&val)
+            .ok_or_else(|| ApiError::Parse("Failed to parse renamed playlist".into()))
     }
 
-    pub async fn delete_playlist(
-        &self,
-        token: &str,
-        uid: u64,
-        kind: &str,
-    ) -> Result<(), ApiError> {
+    pub async fn delete_playlist(&self, token: &str, uid: u64, kind: &str) -> Result<(), ApiError> {
         let path = format!(
             "/users/{}/playlists/{}/delete",
             uid,
@@ -1853,8 +1878,7 @@ impl YandexMusicClient {
         };
         let clean_id = clean_track_id(track_id);
         let ts = Utc::now().timestamp();
-        let sign =
-            sign_yandex_lyrics(clean_id, ts).map_err(|e| ApiError::Parse(e.to_string()))?;
+        let sign = sign_yandex_lyrics(clean_id, ts).map_err(|e| ApiError::Parse(e.to_string()))?;
         let path = format!(
             "/tracks/{}/lyrics?format=LRC&timeStamp={}&sign={}",
             clean_id,
@@ -2049,7 +2073,12 @@ pub fn parse_account_json(val: &Value) -> AccountInfo {
 
     let avatar_url = field_str("avatarHash")
         .or_else(|| field_str("defaultAvatarId"))
-        .map(|hash| format!("https://avatars.mds.yandex.net/get-yapic/{}/islands-200", hash));
+        .map(|hash| {
+            format!(
+                "https://avatars.mds.yandex.net/get-yapic/{}/islands-200",
+                hash
+            )
+        });
 
     AccountInfo {
         authenticated: uid.is_some(),
@@ -2173,10 +2202,8 @@ fn value_as_id(v: &Value) -> Option<String> {
         }
     } else if let Some(n) = v.as_u64() {
         Some(n.to_string())
-    } else if let Some(n) = v.as_i64() {
-        Some(n.to_string())
     } else {
-        None
+        v.as_i64().map(|n| n.to_string())
     }
 }
 
@@ -2254,6 +2281,49 @@ pub fn parse_album(v: &Value) -> Option<Album> {
     })
 }
 
+pub(crate) fn cdn_cover(uri: &str) -> Option<String> {
+    let uri = uri.trim();
+    let raw = uri
+        .strip_prefix("https://")
+        .or_else(|| uri.strip_prefix("http://"))
+        .unwrap_or(uri)
+        .trim_start_matches('/');
+    let path = raw.split(['?', '#']).next()?;
+    let (host, rest) = path.split_once('/')?;
+    if !matches!(
+        host,
+        "avatars.yandex.net" | "avatars.mds.yandex.net" | "avatars.mds.yandex.ru"
+    ) || rest.is_empty()
+        || rest.contains("..")
+        || rest.contains(['\\', '@', '"', '<', '>'])
+    {
+        return None;
+    }
+    let path = path.replace("%25%25", "%%");
+    if let Some((base, tail)) = path.rsplit_once('/') {
+        let sized = tail
+            .split_once('x')
+            .is_some_and(|(w, h)| w.parse::<u32>().is_ok() && h.parse::<u32>().is_ok());
+        if sized || tail == "orig" || tail == "original" {
+            return Some(format!("{base}/%%"));
+        }
+    }
+    Some(path)
+}
+
+fn track_cover(v: &Value) -> Option<String> {
+    [
+        "/coverUri",
+        "/cover/uri",
+        "/albums/0/coverUri",
+        "/albums/0/cover/uri",
+        "/ogImage",
+        "/albums/0/ogImage",
+    ]
+    .into_iter()
+    .find_map(|ptr| cdn_cover(v.pointer(ptr)?.as_str()?))
+}
+
 pub fn parse_track(v: &Value) -> Option<Track> {
     let id = v.get("id").and_then(value_as_id)?;
     let title = v
@@ -2273,20 +2343,14 @@ pub fn parse_track(v: &Value) -> Option<Track> {
         .and_then(|x| x.as_array())
         .map(|arr| arr.iter().filter_map(parse_album).collect())
         .unwrap_or_default();
-    let cover_uri = v
-        .get("coverUri")
-        .or_else(|| v.get("ogImage"))
-        .and_then(|x| x.as_str())
-        .map(String::from)
-        .or_else(|| albums.first().and_then(|a| a.cover_uri.clone()));
+    let cover_uri = track_cover(v);
     let available = v.get("available").and_then(|x| x.as_bool()).unwrap_or(true);
     let explicit = v
         .get("contentWarning")
         .and_then(|x| x.as_str())
         .map(|s| s == "explicit")
         .unwrap_or(false)
-        || v
-            .get("disclaimers")
+        || v.get("disclaimers")
             .and_then(|x| x.as_array())
             .map(|a| a.iter().any(|d| d.as_str() == Some("explicit")))
             .unwrap_or(false);
@@ -2327,10 +2391,7 @@ pub fn parse_playlist(v: &Value) -> Option<Playlist> {
         .get("description")
         .and_then(|x| x.as_str())
         .map(String::from);
-    let track_count = v
-        .get("trackCount")
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0) as u32;
+    let track_count = v.get("trackCount").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
     let cover_uri = v
         .pointer("/cover/uri")
         .or_else(|| v.pointer("/cover/itemsUri/0"))
@@ -2469,8 +2530,7 @@ mod tests {
                 { "track": { "id": "1", "title": "Промокод Upgrade", "available": true } }
             ]
         });
-        let (bid, tracks, promo_ban) =
-            parse_rotor_sequence(&val, &HashSet::new(), &HashSet::new());
+        let (bid, tracks, promo_ban) = parse_rotor_sequence(&val, &HashSet::new(), &HashSet::new());
         assert_eq!(bid.as_deref(), Some("b1"));
         assert!(tracks.is_empty());
         assert!(promo_ban);

@@ -6,6 +6,8 @@
 /.ym-data/
 /.ym-liquid-data/
 **/auth.json
+**/session.enc
+/node_modules/
 
 # Signing keys and built APKs (published via GitHub Releases)
 *.keystore

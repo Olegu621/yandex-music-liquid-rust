@@ -2249,7 +2249,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "ym-android"
-version = "1.0.0"
+version = "1.0.5"
 dependencies = [
  "android_logger",
  "jni",
@@ -2261,7 +2261,7 @@ dependencies = [
 
 [[package]]
 name = "ym-core"
-version = "1.0.0"
+version = "1.0.5"
 dependencies = [
  "aes",
  "axum",
@@ -2275,6 +2275,7 @@ dependencies = [
  "id3",
  "image",
  "md-5",
+ "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
@@ -2282,14 +2283,13 @@ dependencies = [
  "sha2",
  "thiserror 2.0.24",
  "tokio",
- "tower-http",
  "tracing",
  "urlencoding",
 ]
 
 [[package]]
 name = "ym-desktop"
-version = "1.0.0"
+version = "1.0.5"
 dependencies = [
  "tokio",
  "tracing-subscriber",

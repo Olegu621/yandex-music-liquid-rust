@@ -6,12 +6,11 @@ use crate::models::{
 };
 use crate::musixmatch::{fetch_lrclib_lyrics, fetch_musixmatch_lyrics};
 use crate::palette::{extract_palette_from_bytes, PaletteCache};
-use crate::storage::{cover_cache_filename, normalize_oauth_token, sanitize_id_filename, AppStorage};
-use crate::ui_assets;
-use crate::yandex_api::{
-    DevicePollResult, YandexMusicClient, OAUTH_AUTHORIZE_URL, OAUTH_DESKTOP_CLIENT_ID,
-    OAUTH_REDIRECT_PREFIX,
+use crate::storage::{
+    cover_cache_filename, normalize_oauth_token, sanitize_id_filename, AppStorage,
 };
+use crate::ui_assets;
+use crate::yandex_api::{DevicePollResult, VibeOptions, YandexMusicClient};
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
@@ -31,7 +30,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{broadcast, Mutex, RwLock};
-use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 const STREAM_CACHE_MAX_TRACKS: usize = 40;
 const COVER_RAM_MAX_BYTES: usize = 3 * 1024 * 1024;
@@ -95,6 +93,10 @@ pub struct CachedStreamMeta {
 }
 
 pub struct AppState {
+    session_gate: RwLock<()>,
+    generation: AtomicU64,
+    cache_epoch: AtomicU64,
+    cache_commit: Mutex<()>,
     pub api: Arc<YandexMusicClient>,
     pub storage: Arc<AppStorage>,
     pub palettes: Arc<PaletteCache>,
@@ -115,23 +117,32 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(data_dir: PathBuf, music_dir: PathBuf) -> Arc<Self> {
+        Self::from_storage(AppStorage::new(data_dir, music_dir))
+    }
+    pub fn from_storage(storage: AppStorage) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(128);
-        let storage = Arc::new(AppStorage::new(data_dir, music_dir));
+        let storage = Arc::new(storage);
         let initial_acc = storage.get_cached_account_blocking();
 
         // Hydrate persisted stream LRU cache from disk so cached tracks survive app restarts!
         let mut initial_streams = HashMap::new();
         let mut initial_lru = VecDeque::new();
         for (tid, path, ext, _) in storage.scan_existing_stream_cache() {
-            let codec = ext_to_codec(&ext).to_string();
-            let bitrate_kbps = if codec == "flac" { 1000 } else { 320 };
+            let metadata = std::fs::read(path.with_extension(format!("{ext}.json")))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<(String, u32, bool)>(&b).ok());
+            let Some((codec, bitrate_kbps, is_preview)) = metadata else {
+                // Older files don't identify previews. They are disposable stream cache only.
+                let _ = std::fs::remove_file(path);
+                continue;
+            };
             initial_streams.insert(
                 tid.clone(),
                 CachedStreamMeta {
                     file_path: path,
                     codec,
                     bitrate_kbps,
-                    is_preview: false,
+                    is_preview,
                 },
             );
             initial_lru.push_back(tid);
@@ -140,6 +151,7 @@ impl AppState {
             if let Some(oldest) = initial_lru.pop_front() {
                 if let Some(old) = initial_streams.remove(&oldest) {
                     let _ = std::fs::remove_file(&old.file_path);
+                    let _ = std::fs::remove_file(meta_path(&old.file_path));
                 }
             } else {
                 break;
@@ -147,6 +159,10 @@ impl AppState {
         }
 
         Arc::new(Self {
+            session_gate: RwLock::new(()),
+            generation: AtomicU64::new(0),
+            cache_epoch: AtomicU64::new(0),
+            cache_commit: Mutex::new(()),
             api: Arc::new(YandexMusicClient::new()),
             storage,
             palettes: Arc::new(PaletteCache::new()),
@@ -178,6 +194,12 @@ impl AppState {
     }
 
     pub async fn register_cached_stream(&self, track_id: String, meta: CachedStreamMeta) {
+        let sidecar = meta_path(&meta.file_path);
+        if let Ok(bytes) = serde_json::to_vec(&(&meta.codec, meta.bitrate_kbps, meta.is_preview)) {
+            if tokio::fs::write(&sidecar, bytes).await.is_err() {
+                let _ = tokio::fs::remove_file(sidecar).await;
+            }
+        }
         let mut evicted_paths = Vec::new();
         {
             let mut map = self.stream_cache.write().await;
@@ -197,15 +219,18 @@ impl AppState {
         }
         // Delete evicted files AFTER releasing RwLock (zero lock-held eMMC I/O!)
         for path in evicted_paths {
+            let _ = tokio::fs::remove_file(meta_path(&path)).await;
             let _ = tokio::fs::remove_file(path).await;
         }
     }
 
-    pub async fn invalidate_stream_cache(&self) {
+    pub async fn invalidate_stream_cache(&self) -> u64 {
+        let _commit = self.cache_commit.lock().await;
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         self.resolved_streams.write().await.clear();
         self.stream_cache.write().await.clear();
         self.stream_lru.write().await.clear();
-        let _ = self.storage.clear_stream_cache().await;
+        self.storage.clear_stream_cache().await
     }
 
     async fn current_download_cancel_flag(&self) -> Arc<AtomicBool> {
@@ -223,7 +248,18 @@ impl AppState {
         self.active_downloads.write().await.clear();
     }
 
-    pub async fn authenticate_with_token(
+    async fn reset_session(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.cancel_downloads().await;
+        self.liked_ids.write().await.clear();
+        self.liked_id_order.write().await.clear();
+        self.liked_album_ids.write().await.clear();
+        self.liked_artist_ids.write().await.clear();
+        *self.cached_account.write().await = self.storage.get_cached_account().await;
+        self.invalidate_stream_cache().await;
+    }
+
+    async fn authenticate_with_token(
         &self,
         raw_token: &str,
     ) -> Result<AccountInfo, (StatusCode, String)> {
@@ -237,12 +273,11 @@ impl AppState {
         // Validate candidate token BEFORE replacing any working stored credentials (OpenStation contract)
         match self.api.verify_account(&clean).await {
             Ok(acc) => {
-                self.storage.set_auth(Some(clean.clone()), Some(acc.clone())).await;
-                *self.cached_account.write().await = acc.clone();
-                self.invalidate_stream_cache().await;
-                if let Some(uid) = acc.uid {
-                    self.sync_user_like_sets(&clean, uid).await;
-                }
+                self.storage
+                    .set_auth(Some(clean), Some(acc.clone()))
+                    .await
+                    .map_err(|e| (storage_error(e), "Не удалось сохранить сеанс".into()))?;
+                self.reset_session().await;
                 Ok(acc)
             }
             Err(e) if e.is_auth_rejected() => Err((
@@ -275,43 +310,40 @@ impl AppState {
         }
     }
 
-    pub async fn refresh_account_and_likes(&self) -> AccountInfo {
-        let Some(tok) = self.storage.get_token().await else {
-            let def = AccountInfo::default();
-            *self.cached_account.write().await = def.clone();
-            self.liked_ids.write().await.clear();
-            self.liked_id_order.write().await.clear();
-            self.liked_album_ids.write().await.clear();
-            self.liked_artist_ids.write().await.clear();
-            return def;
+    async fn refresh_account_and_likes(&self) -> Result<AccountInfo, StatusCode> {
+        let generation = self.generation.load(Ordering::Acquire);
+        let Some(token) = self.storage.get_token().await else {
+            return Ok(AccountInfo::default());
         };
-
-        match self.api.verify_account(&tok).await {
-            Ok(acc) => {
-                self.storage.set_auth(Some(tok.clone()), Some(acc.clone())).await;
-                *self.cached_account.write().await = acc.clone();
-                if let Some(uid) = acc.uid {
-                    self.sync_user_like_sets(&tok, uid).await;
-                }
-                acc
+        let verified = self.api.verify_account(&token).await;
+        if matches!(&verified,Err(e) if e.is_auth_rejected()) {
+            let _guard = self.session_gate.write().await;
+            if self.generation.load(Ordering::Acquire) != generation {
+                return Err(StatusCode::CONFLICT);
             }
-            Err(e) if e.is_auth_rejected() => {
-                let def = AccountInfo::default();
-                *self.cached_account.write().await = def.clone();
-                self.liked_ids.write().await.clear();
-                self.liked_id_order.write().await.clear();
-                def
-            }
-            Err(_) => {
-                let cached = self.storage.get_cached_account().await;
-                if cached.authenticated {
-                    *self.cached_account.write().await = cached.clone();
-                    cached
-                } else {
-                    self.cached_account.read().await.clone()
-                }
-            }
+            self.storage
+                .set_auth(None, None)
+                .await
+                .map_err(storage_error)?;
+            self.reset_session().await;
+            return Ok(AccountInfo::default());
         }
+        let _guard = self.session_gate.read().await;
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Err(StatusCode::CONFLICT);
+        }
+        let cached = self.storage.get_cached_account().await;
+        let Ok(account) = verified else {
+            return Ok(cached);
+        };
+        if cached.uid != account.uid {
+            return Err(StatusCode::CONFLICT);
+        }
+        *self.cached_account.write().await = account.clone();
+        if let Some(uid) = account.uid {
+            self.sync_user_like_sets(&token, uid).await;
+        }
+        Ok(account)
     }
 
     async fn maybe_restore_clean_covers(&self, tracks: &mut [Track]) {
@@ -377,6 +409,7 @@ impl AppState {
         net_hint: Option<&str>,
         force_refresh: bool,
     ) -> Result<ResolvedStream, String> {
+        let epoch = self.cache_epoch.load(Ordering::Acquire);
         let quality = self.effective_quality(net_hint).await;
         let cache_key = format!("{}:{:?}", track_id, quality);
 
@@ -397,6 +430,9 @@ impl AppState {
 
         {
             let mut map = self.resolved_streams.write().await;
+            if self.cache_epoch.load(Ordering::Acquire) != epoch {
+                return Err("Session changed".into());
+            }
             if map.len() > 80 {
                 let cutoff = Duration::from_secs(RESOLVED_TTL_SECS);
                 map.retain(|_, (_, ts)| ts.elapsed() < cutoff);
@@ -416,7 +452,11 @@ impl AppState {
         &self,
         track_id: &str,
         net_hint: Option<&str>,
+        epoch: u64,
     ) -> Result<CachedStreamMeta, String> {
+        if self.cache_epoch.load(Ordering::Acquire) != epoch {
+            return Err("Session changed".into());
+        }
         if let Some((meta, _)) = self.lookup_local_stream(track_id).await {
             return Ok(meta);
         }
@@ -450,15 +490,12 @@ impl AppState {
         }
 
         let ext = codec_to_ext(&resolved.codec);
-        let safe_tid: String = track_id
-            .chars()
-            .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
-            .collect();
+        let safe_tid = sanitize_id_filename(track_id);
         let file_path = self
             .storage
             .stream_cache_dir
             .join(format!("{}.{}", safe_tid, ext));
-        let tmp_path = file_path.with_extension(format!("{}.tmp", ext));
+        let tmp_path = file_path.with_extension(format!("{}.{}.tmp", epoch, ext));
 
         let mut file = tokio::fs::File::create(&tmp_path)
             .await
@@ -483,6 +520,12 @@ impl AppState {
         }
         file.flush().await.map_err(|e| e.to_string())?;
         drop(file);
+        let _commit = self.cache_commit.lock().await;
+        if self.cache_epoch.load(Ordering::Acquire) != epoch {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err("Session changed".into());
+        }
+        let _ = tokio::fs::remove_file(meta_path(&file_path)).await;
         tokio::fs::rename(&tmp_path, &file_path)
             .await
             .map_err(|e| e.to_string())?;
@@ -502,34 +545,44 @@ impl AppState {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    // Strictly allow only localhost / 127.0.0.1 origins — blocks third-party web pages from reading OAuth tokens!
-    let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(|origin, _| {
-            origin
-                .to_str()
-                .map(is_localhost_origin)
-                .unwrap_or(false)
-        }))
-        .allow_methods(Any)
-        .allow_headers(Any);
-
+    // A profile switch is exclusive with requests that read or update personal data.
+    let gate = state.clone();
     Router::new()
         // Embedded Liquid Glass UI assets (with ETag 304)
         .route("/", get(serve_index))
         .route("/styles.css", get(serve_css))
+        .route("/glass/:name", get(serve_lens))
         .route("/shader.js", get(serve_shader_js))
         .route("/app.js", get(serve_app_js))
+        .route(
+            "/effects.js",
+            get(|headers: HeaderMap| async move {
+                serve_static_asset(
+                    &headers,
+                    "application/javascript; charset=utf-8",
+                    ui_assets::EFFECTS_JS,
+                )
+            }),
+        )
+        .route(
+            "/device-login.js",
+            get(|headers: HeaderMap| async move {
+                serve_static_asset(
+                    &headers,
+                    "application/javascript; charset=utf-8",
+                    ui_assets::DEVICE_LOGIN_JS,
+                )
+            }),
+        )
         // Health, Instant Bootstrap & Background Account Sync
         .route("/api/health", get(api_health))
         .route("/api/bootstrap", get(api_bootstrap))
         .route("/api/account", get(api_account))
         // Auth (OpenStation + YandexMusicMod-XLam)
-        .route("/api/auth/config", get(api_auth_config))
         .route("/api/auth/device/start", post(api_device_auth_start))
         .route("/api/auth/device/poll", post(api_device_auth_poll))
         .route("/api/auth/token", post(api_set_token))
         .route("/api/auth/logout", post(api_logout))
-        .route("/api/auth/export", get(api_export_token))
         // Music discovery, genres, releases & browsing
         .route("/api/home", get(api_home))
         .route("/api/releases", get(api_releases))
@@ -539,7 +592,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/search", get(api_search))
         .route("/api/search/suggest", get(api_search_suggest))
         .route("/api/search/history", delete(api_clear_search_history))
-        .route("/api/search/history/:q", delete(api_delete_search_history_item))
+        .route(
+            "/api/search/history/:q",
+            delete(api_delete_search_history_item),
+        )
         .route("/api/collection", get(api_collection))
         .route("/api/likes/tracks", get(api_liked_tracks_page))
         .route("/api/album/:id", get(api_album))
@@ -599,13 +655,48 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/cover/:size/*uri", get(serve_cover))
         // WebSocket live events
         .route("/ws", get(ws_handler))
-        .layer(cors)
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let st = gate.clone();
+                async move {
+                    let path = req.uri().path();
+                    let generation = st.generation.load(Ordering::Acquire);
+                    if matches!(
+                        path,
+                        "/api/auth/logout" | "/api/auth/token" | "/api/auth/device/poll"
+                    ) {
+                        let _exclusive = st.session_gate.write().await;
+                        if generation != st.generation.load(Ordering::Acquire) {
+                            return StatusCode::CONFLICT.into_response();
+                        }
+                        next.run(req).await
+                    } else if (path.starts_with("/api/") && path != "/api/account")
+                        || path.starts_with("/stream/")
+                    {
+                        let _active = st.session_gate.read().await;
+                        if generation != st.generation.load(Ordering::Acquire) {
+                            return StatusCode::CONFLICT.into_response();
+                        }
+                        next.run(req).await
+                    } else {
+                        next.run(req).await
+                    }
+                }
+            },
+        ))
         .with_state(state)
 }
 
-fn serve_static_asset(headers: &HeaderMap, content_type: &'static str, body: &'static str) -> Response {
+fn serve_static_asset(
+    headers: &HeaderMap,
+    content_type: &'static str,
+    body: &'static str,
+) -> Response {
     let etag = format!("\"ym-{}-{:x}\"", env!("CARGO_PKG_VERSION"), body.len());
-    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+    if let Some(inm) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
         if inm.trim() == etag {
             return Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
@@ -624,6 +715,23 @@ fn serve_static_asset(headers: &HeaderMap, content_type: &'static str, body: &'s
         .unwrap()
 }
 
+async fn serve_lens(Path(name): Path<String>) -> Response {
+    let image: &'static [u8] = match name.as_str() {
+        "pill.png" => include_bytes!("../../../ui/glass/pill.png"),
+        "round.png" => include_bytes!("../../../ui/glass/round.png"),
+        "panel.png" => include_bytes!("../../../ui/glass/panel.png"),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "private, max-age=604800, immutable"),
+        ],
+        image,
+    )
+        .into_response()
+}
+
 async fn serve_index(headers: HeaderMap) -> Response {
     serve_static_asset(&headers, "text/html; charset=utf-8", ui_assets::INDEX_HTML)
 }
@@ -633,11 +741,19 @@ async fn serve_css(headers: HeaderMap) -> Response {
 }
 
 async fn serve_shader_js(headers: HeaderMap) -> Response {
-    serve_static_asset(&headers, "application/javascript; charset=utf-8", ui_assets::SHADER_JS)
+    serve_static_asset(
+        &headers,
+        "application/javascript; charset=utf-8",
+        ui_assets::SHADER_JS,
+    )
 }
 
 async fn serve_app_js(headers: HeaderMap) -> Response {
-    serve_static_asset(&headers, "application/javascript; charset=utf-8", ui_assets::APP_JS)
+    serve_static_asset(
+        &headers,
+        "application/javascript; charset=utf-8",
+        ui_assets::APP_JS,
+    )
 }
 
 async fn api_health() -> impl IntoResponse {
@@ -652,18 +768,23 @@ async fn api_bootstrap(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     let search_history = state.storage.get_search_history().await;
     let offline_tracks = state.storage.get_offline_tracks().await;
     let playback_state = state.storage.get_playback_state().await;
-    let cache_stats = state.storage.cache_stats().await;
+    let cached_home = state.storage.cached_home(account.uid).await;
     let liked_ids: Vec<String> = state.liked_ids.read().await.iter().cloned().collect();
     let liked_album_ids: Vec<String> = state.liked_album_ids.read().await.iter().cloned().collect();
-    let liked_artist_ids: Vec<String> = state.liked_artist_ids.read().await.iter().cloned().collect();
-    let active_downloads: Vec<DownloadEvent> =
-        state.active_downloads.read().await.values().cloned().collect();
-
-    // Trigger non-blocking background account & likes sync
-    let st_bg = state.clone();
-    tokio::spawn(async move {
-        let _ = st_bg.refresh_account_and_likes().await;
-    });
+    let liked_artist_ids: Vec<String> = state
+        .liked_artist_ids
+        .read()
+        .await
+        .iter()
+        .cloned()
+        .collect();
+    let active_downloads: Vec<DownloadEvent> = state
+        .active_downloads
+        .read()
+        .await
+        .values()
+        .cloned()
+        .collect();
 
     Json(json!({
         "account": account,
@@ -675,7 +796,7 @@ async fn api_bootstrap(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         "likedAlbumIds": liked_album_ids,
         "likedArtistIds": liked_artist_ids,
         "playbackState": playback_state,
-        "cacheStats": cache_stats,
+        "cachedHome": cached_home,
         "engine": {
             "name": "Яндекс Музыка · Rust Engine",
             "author": "Olegu621",
@@ -687,24 +808,22 @@ async fn api_bootstrap(State(state): State<Arc<AppState>>) -> impl IntoResponse 
 }
 
 async fn api_account(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let account = state.refresh_account_and_likes().await;
+    let account = state.refresh_account_and_likes().await?;
     let liked_ids: Vec<String> = state.liked_ids.read().await.iter().cloned().collect();
     let liked_album_ids: Vec<String> = state.liked_album_ids.read().await.iter().cloned().collect();
-    let liked_artist_ids: Vec<String> = state.liked_artist_ids.read().await.iter().cloned().collect();
-    Json(json!({
+    let liked_artist_ids: Vec<String> = state
+        .liked_artist_ids
+        .read()
+        .await
+        .iter()
+        .cloned()
+        .collect();
+    Ok::<_, StatusCode>(Json(json!({
         "account": account,
         "likedIds": liked_ids,
         "likedAlbumIds": liked_album_ids,
         "likedArtistIds": liked_artist_ids,
-    }))
-}
-
-async fn api_auth_config() -> impl IntoResponse {
-    Json(json!({
-        "desktopClientId": OAUTH_DESKTOP_CLIENT_ID,
-        "redirectPrefix": OAUTH_REDIRECT_PREFIX,
-        "authorizeUrl": OAUTH_AUTHORIZE_URL,
-    }))
+    })))
 }
 
 async fn api_device_auth_start(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -803,42 +922,23 @@ async fn api_set_token(
 }
 
 async fn api_logout(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state.storage.set_auth(None, None).await;
-    *state.cached_account.write().await = AccountInfo::default();
-    state.liked_ids.write().await.clear();
-    state.liked_id_order.write().await.clear();
-    state.liked_album_ids.write().await.clear();
-    state.liked_artist_ids.write().await.clear();
-    state.invalidate_stream_cache().await;
-    Json(json!({ "ok": true }))
+    state
+        .storage
+        .set_auth(None, None)
+        .await
+        .map_err(storage_error)?;
+    state.reset_session().await;
+    Ok::<_, StatusCode>(Json(json!({"ok":true})))
 }
 
-async fn api_export_token(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    // Reject cross-site requests attempting to exfiltrate the user's OAuth token
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        if !is_localhost_origin(origin) {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": "Cross-origin token export blocked" })),
-            );
-        }
-    }
-    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        if sfs.eq_ignore_ascii_case("cross-site") {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": "Cross-site token export blocked" })),
-            );
-        }
-    }
-    let token = state.storage.get_token().await;
-    (StatusCode::OK, Json(json!({ "token": token })))
+fn storage_error(err: std::io::Error) -> StatusCode {
+    tracing::error!("Storage operation failed: {}", err);
+    StatusCode::INTERNAL_SERVER_ERROR
 }
 
 async fn api_home(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let generation = state.generation.load(Ordering::Acquire);
+    let uid = state.storage.get_cached_account().await.uid;
     let token = state.storage.get_token().await;
     let liked = state.liked_ids.read().await.clone();
     let offline = state.offline_id_set().await;
@@ -850,14 +950,16 @@ async fn api_home(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         state.api.get_personal_playlists(token.as_deref()),
         state.api.get_my_vibe(
             token.as_deref(),
-            &settings.vibe_mood,
-            &settings.vibe_energy,
-            &settings.vibe_diversity,
-            &settings.vibe_language,
-            &settings.vibe_activity,
-            None,
-            None,
-            None,
+            VibeOptions {
+                mood: &settings.vibe_mood,
+                energy: &settings.vibe_energy,
+                diversity: &settings.vibe_diversity,
+                language: &settings.vibe_language,
+                activity: &settings.vibe_activity,
+                seed_override: None,
+                session_id: None,
+                queue_last_id: None
+            },
             &liked,
             &offline
         )
@@ -879,22 +981,40 @@ async fn api_home(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         Err(_) => (vec![], None, None, false),
     };
 
-    state.maybe_restore_clean_covers(&mut chart_tracks).await;
-    state.maybe_restore_clean_covers(&mut vibe_tracks).await;
+    tokio::join!(
+        state.maybe_restore_clean_covers(&mut chart_tracks),
+        state.maybe_restore_clean_covers(&mut vibe_tracks)
+    );
 
-    (
-        StatusCode::OK,
-        Json(json!(HomeFeed {
-            chart_title,
-            chart_tracks,
-            new_releases,
-            personal_playlists,
-            vibe_tracks,
-            vibe_session_id,
-            vibe_batch_id,
-            vibe_promo_ban,
-        })),
-    )
+    if generation != state.generation.load(Ordering::Acquire)
+        || state.storage.get_cached_account().await.uid != uid
+        || state.storage.get_token().await != token
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"Сеанс изменился"})),
+        );
+    }
+    let feed = HomeFeed {
+        chart_title,
+        chart_tracks,
+        new_releases,
+        personal_playlists,
+        vibe_tracks,
+        vibe_session_id,
+        vibe_batch_id,
+        vibe_promo_ban,
+    };
+    let response = Json(json!(&feed));
+    if !feed.chart_tracks.is_empty() || !feed.new_releases.is_empty() {
+        let storage = state.storage.clone();
+        tokio::spawn(async move {
+            if let Err(e) = storage.save_home(uid, feed).await {
+                tracing::warn!("Home preview unavailable: {e}");
+            }
+        });
+    }
+    (StatusCode::OK, response)
 }
 
 async fn api_releases(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -973,14 +1093,16 @@ async fn api_vibe(
         .api
         .get_my_vibe(
             token.as_deref(),
-            &mood,
-            &energy,
-            &diversity,
-            &language,
-            &activity,
-            q.seed.as_deref(),
-            q.session_id.as_deref(),
-            q.last.as_deref(),
+            VibeOptions {
+                mood: &mood,
+                energy: &energy,
+                diversity: &diversity,
+                language: &language,
+                activity: &activity,
+                seed_override: q.seed.as_deref(),
+                session_id: q.session_id.as_deref(),
+                queue_last_id: q.last.as_deref(),
+            },
             &liked,
             &offline,
         )
@@ -1040,12 +1162,16 @@ async fn api_search(
     if text.is_empty() {
         return (
             StatusCode::OK,
-            Json(json!({ "query": "", "page": 0, "hasMore": false, "tracks": [], "albums": [], "artists": [], "playlists": [] })),
+            Json(
+                json!({ "query": "", "page": 0, "hasMore": false, "tracks": [], "albums": [], "artists": [], "playlists": [] }),
+            ),
         );
     }
     let page = q.page.unwrap_or(0);
     if page == 0 {
-        state.storage.push_search_history(text).await;
+        if let Err(e) = state.storage.push_search_history(text).await {
+            storage_error(e);
+        }
     }
     let token = state.storage.get_token().await;
     let liked = state.liked_ids.read().await.clone();
@@ -1081,19 +1207,25 @@ async fn api_search_suggest(
 }
 
 async fn api_clear_search_history(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state.storage.clear_search_history().await;
-    Json(json!({ "ok": true }))
+    state
+        .storage
+        .clear_search_history()
+        .await
+        .map_err(storage_error)?;
+    Ok::<_, StatusCode>(Json(json!({ "ok": true })))
 }
 
 async fn api_delete_search_history_item(
     State(state): State<Arc<AppState>>,
     Path(q): Path<String>,
 ) -> impl IntoResponse {
-    let decoded = urlencoding::decode(&q)
-        .map(|s| s.into_owned())
-        .unwrap_or(q);
-    state.storage.remove_search_history_item(&decoded).await;
-    Json(json!({ "ok": true }))
+    let decoded = urlencoding::decode(&q).map(|s| s.into_owned()).unwrap_or(q);
+    state
+        .storage
+        .remove_search_history_item(&decoded)
+        .await
+        .map_err(storage_error)?;
+    Ok::<_, StatusCode>(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -1118,10 +1250,7 @@ async fn api_collection(
     }
 
     let token = state.storage.get_token().await;
-    let mut acc = state.cached_account.read().await.clone();
-    if token.is_some() && acc.uid.is_none() {
-        acc = state.refresh_account_and_likes().await;
-    }
+    let acc = state.cached_account.read().await.clone();
     let offline_set: HashSet<String> = offline_tracks.iter().map(|o| o.track.id.clone()).collect();
 
     let mut liked_tracks = Vec::new();
@@ -1214,11 +1343,9 @@ async fn api_collection(
     };
 
     if fetched_any_remote {
-        let storage_bg = state.storage.clone();
-        let col_bg = col.clone();
-        tokio::spawn(async move {
-            storage_bg.save_cached_collection(&col_bg).await;
-        });
+        if let Err(e) = state.storage.save_cached_collection(&col).await {
+            storage_error(e);
+        }
     }
 
     Json(col)
@@ -1383,7 +1510,12 @@ async fn api_create_playlist(
     }
     match state
         .api
-        .create_playlist(tok, u, &req.title, req.visibility.as_deref().unwrap_or("private"))
+        .create_playlist(
+            tok,
+            u,
+            &req.title,
+            req.visibility.as_deref().unwrap_or("private"),
+        )
         .await
     {
         Ok(pl) => (StatusCode::OK, Json(json!({ "ok": true, "playlist": pl }))),
@@ -1491,7 +1623,13 @@ async fn api_playlist_add_track(
         Some(r) if r > 0 => r,
         _ => state
             .api
-            .get_playlist(Some(tok), &u.to_string(), &kind, &HashSet::new(), &HashSet::new())
+            .get_playlist(
+                Some(tok),
+                &u.to_string(),
+                &kind,
+                &HashSet::new(),
+                &HashSet::new(),
+            )
             .await
             .ok()
             .and_then(|p| p.revision)
@@ -1537,7 +1675,13 @@ async fn api_playlist_remove_track(
         Some(r) if r > 0 => r,
         _ => state
             .api
-            .get_playlist(Some(tok), &u.to_string(), &kind, &HashSet::new(), &HashSet::new())
+            .get_playlist(
+                Some(tok),
+                &u.to_string(),
+                &kind,
+                &HashSet::new(),
+                &HashSet::new(),
+            )
             .await
             .ok()
             .and_then(|p| p.revision)
@@ -1548,7 +1692,10 @@ async fn api_playlist_remove_track(
         .remove_track_from_playlist(tok, u, &kind, rev, req.index)
         .await
     {
-        Ok(new_rev) => (StatusCode::OK, Json(json!({ "ok": true, "revision": new_rev }))),
+        Ok(new_rev) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "revision": new_rev })),
+        ),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "ok": false, "error": e.to_string() })),
@@ -1602,7 +1749,11 @@ async fn api_unlike_track(
         );
     }
     state.liked_ids.write().await.remove(&track_id);
-    state.liked_id_order.write().await.retain(|x| x != &track_id);
+    state
+        .liked_id_order
+        .write()
+        .await
+        .retain(|x| x != &track_id);
     (StatusCode::OK, Json(json!({ "ok": true, "liked": false })))
 }
 
@@ -1625,7 +1776,11 @@ async fn api_dislike_track(
         );
     }
     state.liked_ids.write().await.remove(&track_id);
-    state.liked_id_order.write().await.retain(|x| x != &track_id);
+    state
+        .liked_id_order
+        .write()
+        .await
+        .retain(|x| x != &track_id);
     (StatusCode::OK, Json(json!({ "ok": true })))
 }
 
@@ -1775,13 +1930,17 @@ async fn api_push_history(
     State(state): State<Arc<AppState>>,
     Json(track): Json<Track>,
 ) -> impl IntoResponse {
-    state.storage.push_history(track).await;
-    Json(json!({ "ok": true }))
+    state
+        .storage
+        .push_history(track)
+        .await
+        .map_err(storage_error)?;
+    Ok::<_, StatusCode>(Json(json!({ "ok": true })))
 }
 
 async fn api_clear_history(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state.storage.clear_history().await;
-    Json(json!({ "ok": true }))
+    state.storage.clear_history().await.map_err(storage_error)?;
+    Ok::<_, StatusCode>(Json(json!({ "ok": true })))
 }
 
 async fn api_get_playback_state(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1792,8 +1951,12 @@ async fn api_put_playback_state(
     State(state): State<Arc<AppState>>,
     Json(snap): Json<PlaybackSnapshot>,
 ) -> impl IntoResponse {
-    state.storage.save_playback_state(snap).await;
-    Json(json!({ "ok": true }))
+    state
+        .storage
+        .save_playback_state(snap)
+        .await
+        .map_err(storage_error)?;
+    Ok::<_, StatusCode>(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -1862,7 +2025,7 @@ async fn api_palette(
     Query(q): Query<PaletteQuery>,
 ) -> impl IntoResponse {
     let key = q.cover.trim().to_string();
-    if key.is_empty() {
+    if !is_allowed_cover_uri(&key) {
         return Json(ColorPalette::default());
     }
     if let Some(cached) = state.palettes.get(&key).await {
@@ -1878,11 +2041,7 @@ async fn api_palette(
         return Json(palette);
     }
 
-    let url = if key.starts_with("http") {
-        key.replace("%%", "200x200")
-    } else {
-        format!("https://{}", key.replace("%%", "200x200"))
-    };
+    let url = cover_https(&key, "200x200");
 
     let palette = match state.api.http().get(&url).send().await {
         Ok(resp) if resp.status().is_success() => match resp.bytes().await {
@@ -1907,14 +2066,18 @@ async fn api_put_settings(
     Json(settings): Json<AppSettings>,
 ) -> impl IntoResponse {
     let prev = state.storage.get_settings().await;
-    state.storage.save_settings(settings.clone()).await;
+    state
+        .storage
+        .save_settings(settings.clone())
+        .await
+        .map_err(storage_error)?;
     if prev.quality != settings.quality
         || prev.auto_best_quality != settings.auto_best_quality
         || prev.mobile_quality != settings.mobile_quality
     {
         state.invalidate_stream_cache().await;
     }
-    Json(settings)
+    Ok::<_, StatusCode>(Json(settings))
 }
 
 async fn api_cache_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1922,11 +2085,8 @@ async fn api_cache_stats(State(state): State<Arc<AppState>>) -> impl IntoRespons
 }
 
 async fn api_clear_cache(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let freed_streams = state.storage.clear_stream_cache().await;
+    let freed_streams = state.invalidate_stream_cache().await;
     let freed_covers = state.storage.clear_cover_cache().await;
-    state.resolved_streams.write().await.clear();
-    state.stream_cache.write().await.clear();
-    state.stream_lru.write().await.clear();
     state.cover_ram_cache.write().await.clear();
     Json(json!({
         "ok": true,
@@ -1946,7 +2106,13 @@ async fn api_get_downloads(State(state): State<Arc<AppState>>) -> impl IntoRespo
 }
 
 async fn api_get_active_downloads(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let items: Vec<DownloadEvent> = state.active_downloads.read().await.values().cloned().collect();
+    let items: Vec<DownloadEvent> = state
+        .active_downloads
+        .read()
+        .await
+        .values()
+        .cloned()
+        .collect();
     let count = items.len();
     Json(json!({ "count": count, "items": items }))
 }
@@ -1979,21 +2145,37 @@ async fn api_import_backup(
     Json(payload): Json<BackupPayload>,
 ) -> impl IntoResponse {
     if let Some(s) = payload.settings {
-        state.storage.save_settings(s).await;
+        state
+            .storage
+            .save_settings(s)
+            .await
+            .map_err(storage_error)?;
     }
     if let Some(sh) = payload.search_history {
-        state.storage.clear_search_history().await;
+        state
+            .storage
+            .clear_search_history()
+            .await
+            .map_err(storage_error)?;
         for q in sh.into_iter().take(20).rev() {
-            state.storage.push_search_history(&q).await;
+            state
+                .storage
+                .push_search_history(&q)
+                .await
+                .map_err(storage_error)?;
         }
     }
     if let Some(hist) = payload.history {
-        state.storage.clear_history().await;
+        state.storage.clear_history().await.map_err(storage_error)?;
         for tr in hist.into_iter().take(100).rev() {
-            state.storage.push_history(tr).await;
+            state
+                .storage
+                .push_history(tr)
+                .await
+                .map_err(storage_error)?;
         }
     }
-    Json(json!({ "ok": true }))
+    Ok::<_, StatusCode>(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -2092,13 +2274,21 @@ async fn api_delete_download(
     State(state): State<Arc<AppState>>,
     Path(track_id): Path<String>,
 ) -> impl IntoResponse {
-    let removed = state.storage.delete_offline_track(&track_id).await;
-    Json(json!({ "ok": removed }))
+    let removed = state
+        .storage
+        .delete_offline_track(&track_id)
+        .await
+        .map_err(storage_error)?;
+    Ok::<_, StatusCode>(Json(json!({ "ok": removed })))
 }
 
 async fn api_delete_all_downloads(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let count = state.storage.delete_all_offline_tracks().await;
-    Json(json!({ "ok": true, "removed": count }))
+    let count = state
+        .storage
+        .delete_all_offline_tracks()
+        .await
+        .map_err(storage_error)?;
+    Ok::<_, StatusCode>(Json(json!({ "ok": true, "removed": count })))
 }
 
 #[derive(Deserialize)]
@@ -2161,8 +2351,11 @@ async fn api_prefetch_track(
     }
     let st = state.clone();
     let net = q.net;
+    let epoch = st.cache_epoch.load(Ordering::Acquire);
     tokio::spawn(async move {
-        let _ = st.prefetch_stream_to_disk(&track_id, net.as_deref()).await;
+        let _ = st
+            .prefetch_stream_to_disk(&track_id, net.as_deref(), epoch)
+            .await;
     });
     StatusCode::ACCEPTED
 }
@@ -2192,7 +2385,10 @@ async fn serve_stream(
     {
         Ok(r) => r,
         Err(e) => {
-            return (StatusCode::BAD_GATEWAY, format!("Stream resolve error: {}", e))
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("Stream resolve error: {}", e),
+            )
                 .into_response();
         }
     };
@@ -2274,7 +2470,10 @@ async fn serve_stream(
         if let Some(ref cr) = up_content_range {
             parse_content_range_full_if_complete(cr)
         } else {
-            up_content_length.as_deref().and_then(|s| s.parse::<u64>().ok()).filter(|&n| n > 0)
+            up_content_length
+                .as_deref()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n > 0)
         }
     } else {
         None
@@ -2304,6 +2503,7 @@ async fn serve_stream(
                     codec: resolved.codec.clone(),
                     bitrate_kbps: resolved.bitrate_kbps,
                     is_preview: resolved.is_preview,
+                    epoch: state.cache_epoch.load(Ordering::Acquire),
                     expected_len: exp_len,
                     written: 0,
                     state: state.clone(),
@@ -2328,7 +2528,7 @@ async fn serve_stream(
                             decrypt_yandex_encraw_at_offset(&mut decrypted, hex_key, offset)
                         {
                             return Some((
-                                Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),
+                                Err(std::io::Error::other(e.to_string())),
                                 (s, offset, key, tee),
                             ));
                         }
@@ -2342,7 +2542,7 @@ async fn serve_stream(
                     Some((Ok(out_bytes), (s, offset + len, key, tee)))
                 }
                 Some(Err(e)) => Some((
-                    Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string())),
+                    Err(std::io::Error::other(e.to_string())),
                     (s, offset, key, tee),
                 )),
                 None => {
@@ -2372,7 +2572,10 @@ async fn serve_local_file_stream(meta: CachedStreamMeta, headers: &HeaderMap) ->
     let mut file = match tokio::fs::File::open(&meta.file_path).await {
         Ok(f) => f,
         Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Open error: {}", e))
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Open error: {}", e),
+            )
                 .into_response();
         }
     };
@@ -2380,7 +2583,10 @@ async fn serve_local_file_stream(meta: CachedStreamMeta, headers: &HeaderMap) ->
     let total = match file.metadata().await {
         Ok(m) => m.len() as usize,
         Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Stat error: {}", e))
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Stat error: {}", e),
+            )
                 .into_response();
         }
     };
@@ -2405,7 +2611,10 @@ async fn serve_local_file_stream(meta: CachedStreamMeta, headers: &HeaderMap) ->
     let len = if total == 0 { 0 } else { end - start + 1 };
     if start > 0 {
         if let Err(e) = file.seek(SeekFrom::Start(start as u64)).await {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("Seek error: {}", e))
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Seek error: {}", e),
+            )
                 .into_response();
         }
     }
@@ -2420,7 +2629,10 @@ async fn serve_local_file_stream(meta: CachedStreamMeta, headers: &HeaderMap) ->
             Ok(0) => None,
             Ok(n) => {
                 buf.truncate(n);
-                Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), (f, remaining - n)))
+                Some((
+                    Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                    (f, remaining - n),
+                ))
             }
             Err(e) => Some((Err(e), (f, 0))),
         }
@@ -2470,6 +2682,9 @@ fn parse_range_header(range: &str, total: usize) -> Option<(usize, usize)> {
 
     if start_s.is_empty() {
         let suffix: usize = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
         let start = total.saturating_sub(suffix);
         Some((start, total - 1))
     } else {
@@ -2542,11 +2757,7 @@ async fn serve_cover(
     }
 
     // 4. Live fetch from Yandex CDN (write to slow eMMC asynchronously so response returns immediately!)
-    let target_url = if clean_uri.starts_with("https://") || clean_uri.starts_with("http://") {
-        clean_uri.replace("%%", clean_size)
-    } else {
-        format!("https://{}", clean_uri.replace("%%", clean_size))
-    };
+    let target_url = cover_https(clean_uri, clean_size);
 
     if let Ok(resp) = state.api.http().get(&target_url).send().await {
         if resp.status().is_success() {
@@ -2588,13 +2799,13 @@ async fn promote_cover_ram(state: &AppState, key: String, bytes: Bytes) {
     state.cover_ram_cache.write().await.insert(key, bytes);
 }
 
-fn is_localhost_origin(origin: &str) -> bool {
-    let low = origin.trim().to_ascii_lowercase();
-    low.starts_with("http://127.0.0.1")
-        || low.starts_with("http://localhost")
-        || low.starts_with("https://127.0.0.1")
-        || low.starts_with("https://localhost")
-        || low == "null"
+fn cover_https(uri: &str, size: &str) -> String {
+    let raw = uri
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches('/');
+    format!("https://{}", raw.replace("%%", size))
 }
 
 fn is_allowed_cover_uri(uri: &str) -> bool {
@@ -2615,15 +2826,13 @@ fn is_allowed_cover_uri(uri: &str) -> bool {
         host.as_str(),
         "avatars.yandex.net"
             | "avatars.mds.yandex.net"
+            | "avatars.mds.yandex.ru"
             | "music.yandex.net"
             | "music.yandex.ru"
     )
 }
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> impl IntoResponse {
     ws.on_upgrade(|socket| handle_ws(socket, state))
 }
 
@@ -2650,6 +2859,7 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
 }
 
 struct TeeCacheWriter {
+    epoch: u64,
     file: Option<tokio::fs::File>,
     tmp_path: PathBuf,
     final_path: PathBuf,
@@ -2687,6 +2897,11 @@ impl TeeCacheWriter {
             if self.written == self.expected_len && self.expected_len > 0 && f.flush().await.is_ok()
             {
                 drop(f);
+                let _commit = self.state.cache_commit.lock().await;
+                if self.state.cache_epoch.load(Ordering::Acquire) != self.epoch {
+                    return;
+                }
+                let _ = tokio::fs::remove_file(meta_path(&self.final_path)).await;
                 if tokio::fs::rename(&self.tmp_path, &self.final_path)
                     .await
                     .is_ok()
@@ -2736,13 +2951,10 @@ fn parse_content_range_full_if_complete(val: &str) -> Option<u64> {
     }
 }
 
-fn ext_to_codec(ext: &str) -> &'static str {
-    match ext.to_ascii_lowercase().as_str() {
-        "flac" => "flac",
-        "m4a" => "aac-mp4",
-        "aac" => "aac",
-        _ => "mp3",
-    }
+fn meta_path(path: &std::path::Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".json");
+    PathBuf::from(name)
 }
 
 fn codec_to_ext(codec: &str) -> &'static str {
@@ -2777,11 +2989,8 @@ mod tests {
     use crate::models::LyricLine;
 
     fn temp_test_dirs(name: &str) -> (PathBuf, PathBuf) {
-        let base = std::env::temp_dir().join(format!(
-            "ym_core_test_{}_{}",
-            name,
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("ym_core_test_{}_{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let data = base.join("data");
         let music = base.join("music");
@@ -2797,17 +3006,30 @@ mod tests {
         assert_eq!(parse_range_header("bytes=-500", 4096), Some((3596, 4095)));
         assert_eq!(parse_range_header("bytes=0-99999", 4096), Some((0, 4095)));
         assert_eq!(parse_range_header("bytes=4096-", 4096), None);
+        assert_eq!(parse_range_header("bytes=-0", 4096), None);
         assert_eq!(parse_range_header("bytes=500-100", 4096), None);
         assert_eq!(parse_range_header("bytes=0-10", 0), None);
     }
 
     #[test]
     fn test_content_range_helpers() {
-        assert_eq!(parse_content_range_start("bytes 2048-4095/10000"), Some(2048));
+        assert_eq!(
+            parse_content_range_start("bytes 2048-4095/10000"),
+            Some(2048)
+        );
         assert_eq!(parse_range_start_hint("bytes=4096-8191"), Some(4096));
-        assert_eq!(parse_content_range_full_if_complete("bytes 0-999/1000"), Some(1000));
-        assert_eq!(parse_content_range_full_if_complete("bytes 0-500/1000"), None);
-        assert_eq!(parse_content_range_full_if_complete("bytes 10-999/1000"), None);
+        assert_eq!(
+            parse_content_range_full_if_complete("bytes 0-999/1000"),
+            Some(1000)
+        );
+        assert_eq!(
+            parse_content_range_full_if_complete("bytes 0-500/1000"),
+            None
+        );
+        assert_eq!(
+            parse_content_range_full_if_complete("bytes 10-999/1000"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -2820,10 +3042,14 @@ mod tests {
         std::fs::write(&orphan, b"partial").unwrap();
         let valid_cached = orphan_dir.join("999.mp3");
         std::fs::write(&valid_cached, b"0123456789abcdef").unwrap();
+        std::fs::write(meta_path(&valid_cached), br#"["mp3",128,false]"#).unwrap();
 
         let state = AppState::new(data.clone(), music.clone());
         assert!(!orphan.exists(), "orphan .tmp must be cleaned on startup");
-        assert!(state.lookup_local_stream("999").await.is_some(), "cached track must hydrate on startup");
+        assert!(
+            state.lookup_local_stream("999").await.is_some(),
+            "cached track must hydrate on startup"
+        );
 
         // History dedup & ordering
         for i in 0..105 {
@@ -2834,7 +3060,8 @@ mod tests {
                     title: format!("Song {}", i),
                     ..Default::default()
                 })
-                .await;
+                .await
+                .unwrap();
         }
         let hist = state.storage.get_history().await;
         assert_eq!(hist.len(), 100);
@@ -2842,7 +3069,10 @@ mod tests {
 
         // Playback snapshot truncation (120 tracks -> 100 tracks preserving index)
         let tracks: Vec<Track> = (0..120)
-            .map(|i| Track { id: format!("q{}", i), ..Default::default() })
+            .map(|i| Track {
+                id: format!("q{}", i),
+                ..Default::default()
+            })
             .collect();
         state
             .storage
@@ -2854,7 +3084,8 @@ mod tests {
                 repeat: "all".into(),
                 ..Default::default()
             })
-            .await;
+            .await
+            .unwrap();
         let snap = state.storage.get_playback_state().await.unwrap();
         assert_eq!(snap.queue.len(), 100);
         assert_eq!(snap.queue[snap.queue_index as usize].id, "q50");
@@ -2863,7 +3094,10 @@ mod tests {
         let lyr = LyricsResponse {
             synced: true,
             source: "LRCLIB Sync".into(),
-            lines: vec![LyricLine { time_ms: 1200, text: "Привет".into() }],
+            lines: vec![LyricLine {
+                time_ms: 1200,
+                text: "Привет".into(),
+            }],
             plain: Some("Привет".into()),
         };
         state.storage.save_cached_lyrics("777", &lyr).await;
@@ -2871,8 +3105,15 @@ mod tests {
         assert_eq!(got_lyr.lines[0].text, "Привет");
 
         // Offline cover fallback across sizes
-        state.storage.save_offline_cover("avatars.yandex.net/test/%%", "600x600", b"JPEG_OK").await;
-        let cov = state.storage.read_any_cached_cover("avatars.yandex.net/test/%%", "100x100").await.unwrap();
+        state
+            .storage
+            .save_offline_cover("avatars.yandex.net/test/%%", "600x600", b"JPEG_OK")
+            .await;
+        let cov = state
+            .storage
+            .read_any_cached_cover("avatars.yandex.net/test/%%", "100x100")
+            .await
+            .unwrap();
         assert_eq!(cov, b"JPEG_OK");
 
         let _ = std::fs::remove_dir_all(data.parent().unwrap());
@@ -2885,19 +3126,58 @@ mod tests {
         std::fs::create_dir_all(&cached_dir).unwrap();
         let payload: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
         std::fs::write(cached_dir.join("localtest.mp3"), &payload).unwrap();
+        std::fs::write(
+            cached_dir.join("localtest.mp3.json"),
+            br#"["mp3",320,false]"#,
+        )
+        .unwrap();
 
         let handle = crate::start_engine(data.clone(), music.clone(), 0)
             .await
             .expect("start ephemeral engine");
-        let base = format!("http://127.0.0.1:{}", handle.port);
+        let base = handle.base_url;
+        let public = format!("http://127.0.0.1:{}", handle.port);
         let client = reqwest::Client::new();
 
+        assert_eq!(
+            client
+                .get(format!("{public}/api/health"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert!(client
+            .get(format!("{base}/"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        assert_eq!(
+            client
+                .get(format!("{base}/api/auth/export"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
         // Health
-        let r = client.get(format!("{}/api/health", base)).send().await.unwrap();
+        let r = client
+            .get(format!("{}/api/health", base))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
 
         // Guest like must reject with 401
-        let r = client.post(format!("{}/api/likes/555", base)).send().await.unwrap();
+        let r = client
+            .post(format!("{}/api/likes/555", base))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
 
         // Local Range 206 exact slice verification
@@ -2909,7 +3189,11 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(
-            r.headers().get(header::CONTENT_RANGE).unwrap().to_str().unwrap(),
+            r.headers()
+                .get(header::CONTENT_RANGE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             "bytes 100-355/8192"
         );
         let slice = r.bytes().await.unwrap();
@@ -2925,7 +3209,11 @@ mod tests {
         assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
 
         // Backup export & import roundtrip
-        let r = client.get(format!("{}/api/backup", base)).send().await.unwrap();
+        let r = client
+            .get(format!("{}/api/backup", base))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         let backup_json: serde_json::Value = r.json().await.unwrap();
         let r2 = client
@@ -2937,7 +3225,11 @@ mod tests {
         assert_eq!(r2.status(), StatusCode::OK);
 
         // Active downloads endpoint
-        let r = client.get(format!("{}/api/downloads/active", base)).send().await.unwrap();
+        let r = client
+            .get(format!("{}/api/downloads/active", base))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
 
         // Security: SSRF blocked on serve_cover!
@@ -2958,7 +3250,11 @@ mod tests {
         assert_eq!(r_xsite.status(), StatusCode::FORBIDDEN);
 
         // ETag / 304 Not Modified on static asset
-        let r_css = client.get(format!("{}/styles.css", base)).send().await.unwrap();
+        let r_css = client
+            .get(format!("{}/styles.css", base))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r_css.status(), StatusCode::OK);
         let etag = r_css
             .headers()
@@ -2998,13 +3294,14 @@ mod tests {
 
     #[test]
     fn test_security_allowlists() {
-        assert!(is_allowed_cover_uri("avatars.yandex.net/get-music-content/123/abc/%%"));
-        assert!(is_allowed_cover_uri("https://avatars.mds.yandex.net/get-yapic/123/islands-200"));
+        assert!(is_allowed_cover_uri(
+            "avatars.yandex.net/get-music-content/123/abc/%%"
+        ));
+        assert!(is_allowed_cover_uri(
+            "https://avatars.mds.yandex.net/get-yapic/123/islands-200"
+        ));
         assert!(!is_allowed_cover_uri("127.0.0.1/admin"));
         assert!(!is_allowed_cover_uri("evil.com/avatars.yandex.net/foo"));
         assert!(!is_allowed_cover_uri("avatars.yandex.net/../etc/passwd"));
-        assert!(is_localhost_origin("http://127.0.0.1:18473"));
-        assert!(is_localhost_origin("http://localhost:18473"));
-        assert!(!is_localhost_origin("https://attacker.com"));
     }
 }

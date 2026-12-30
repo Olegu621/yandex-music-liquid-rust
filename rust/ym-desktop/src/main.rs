@@ -18,8 +18,8 @@ async fn main() {
         .expect("Failed to start ym-core engine");
 
     println!(
-        "Yandex Music (Rust by Olegu621) running at http://127.0.0.1:{}",
-        handle.port
+        "Yandex Music (Rust by Olegu621) running at {}/",
+        handle.base_url
     );
 
     tokio::signal::ctrl_c()

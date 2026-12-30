@@ -4,6 +4,17 @@
 (function () {
   "use strict";
 
+  const engineBase = location.origin + location.pathname.slice(0, -1);
+  let leavingSession = false;
+  function resetSession() {
+    leavingSession = true;
+    clearTimeout(persistStateTimer);
+    clearTimeout(saveSettingsTimer);
+    state.playGen++;
+    webAudio.pause();
+    if (window.AndroidBridge?.resetSession) window.AndroidBridge.resetSession();
+    else location.reload();
+  }
   const isAndroidNative = () => typeof window.AndroidBridge !== "undefined";
 
   const PLAY_SVG = '<path d="M7 4.5v15l13-7.5z"/>';
@@ -21,7 +32,7 @@
 
   const SPEEDS = [0.75, 1.0, 1.25, 1.5, 2.0];
   const TAB_ORDER = ["home", "search", "collection"];
-  const DEFAULT_GLASS = { glassEdge: 39, glassBlur: 1.0, glassDark: 30 };
+  const DEFAULT_GLASS = { glassEdge: 39, glassBlur: 1.0, glassDark: 0 };
 
   const state = {
     tab: "home",
@@ -167,12 +178,24 @@
     return navigator.onLine === false ? "offline" : "wifi";
   }
 
+  let lastPulse = -Infinity;
   function haptic(kind = "tick") {
+    const now = performance.now();
+    if (now - lastPulse < 48) return;
+    lastPulse = now;
     if (state.settings.hapticsEnabled === false) return;
     if (isAndroidNative() && window.AndroidBridge.hapticTick) {
       try { window.AndroidBridge.hapticTick(kind); } catch {}
     }
   }
+
+  // Fallback for controls without an explicit confirmation. Never pulse on free scrolling.
+  document.addEventListener("click", e => {
+    if (e.target.closest("button:not(:disabled), .album-card, .artist-card, .track-row, .ym-switch")) haptic();
+  });
+  document.addEventListener("change", e => {
+    if (e.target.matches('input[type="checkbox"], input[type="range"]')) haptic();
+  });
 
   function triggerAnim(el, cls) {
     if (!el || state.settings.ecoMode) return;
@@ -286,8 +309,9 @@
   // Helpers
   // =========================================================================
   async function api(path, opts = {}) {
+    if (leavingSession) return { ok: false, aborted: true };
     try {
-      const res = await fetch(path, {
+      const res = await fetch(engineBase + path, {
         headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
         ...opts,
       });
@@ -306,8 +330,40 @@
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><rect width="120" height="120" fill="#233a54"/><path fill="#b8d9f8" d="M63 32v34.5c-2.2-1.3-4.8-2-7.6-2-7.9 0-14.4 6-14.4 13.5S47.5 91.5 55.4 91.5s14.3-6 14.3-13.5V46.2L83 42.6V29l-20 3z"/></svg>'
       );
     }
-    const clean = uri.replace(/^https?:\/\//, "");
-    return `/cover/${size}/${clean}`;
+    const clean = uri.trim().replace(/^(?:https?:)?\/+/, "");
+    return engineBase + "/cover/" + size + "/" + clean.split("/").map(encodeURIComponent).join("/");
+  }
+
+  // Only track artwork goes straight to the image CDN. No token, referrer or API traffic.
+  function trackCoverUrl(uri, size) {
+    if (!uri) return coverUrl(null);
+    const path = uri.trim().replace(/^(?:https?:)?\/+/, "").split(/[?#]/)[0]
+      .replace(/%25%25/g, "%%").replace(/\/(?:orig(?:inal)?|\d+x\d+)$/, "/%%");
+    if (!/^avatars\.(?:yandex\.net|mds\.yandex\.(?:net|ru))\//.test(path) ||
+        /[\\@"<>]|\.\./.test(path)) return coverUrl(null);
+    if (!navigator.onLine) return coverUrl(path, "600x600");
+    return "https://" + path.replace(/%%/g, size).split("/").map(encodeURIComponent).join("/");
+  }
+
+  document.addEventListener("error", event => {
+    const img = event.target;
+    if (!(img instanceof HTMLImageElement)) return;
+    if (img.src.startsWith("https://avatars.")) {
+      const cdn = new URL(img.src);
+      const path = cdn.host + decodeURIComponent(cdn.pathname).replace(/\/\d+x\d+$/, "/%%");
+      img.src = coverUrl(path, "600x600");
+    } else if (img.src.startsWith(engineBase + "/cover/")) {
+      img.src = coverUrl(null);
+    }
+  }, true);
+
+  function setTrackArt(id, track, size) {
+    const img = $(id);
+    const url = trackCoverUrl(track.coverUri, size);
+    if (img._trackArt === url) return;
+    img._trackArt = url;
+    img.decoding = "async";
+    img.src = url;
   }
 
   function artistNames(track) {
@@ -397,7 +453,7 @@
   async function updateCoverPalette(coverUri) {
     if (!coverUri) return;
     const res = await api(`/api/palette?cover=${encodeURIComponent(coverUri)}`);
-    if (res.ok && res.data?.primary) applyPalette(res.data);
+    if (state.currentTrack?.coverUri === coverUri && res.ok && res.data?.primary) applyPalette(res.data);
   }
 
   function updateEqValueLabels(bands) {
@@ -411,7 +467,7 @@
     const s = state.settings;
     const edge = s.glassEdge ?? 39;
     const blur = s.glassBlur ?? 1.0;
-    const dark = s.glassDark ?? 30;
+    const dark = s.glassDark ?? 0;
     const scale = s.uiScale ?? 1.0;
     window.LiquidOptics?.setOpticalParams(edge, blur, dark);
     document.documentElement.style.setProperty("--ui-scale", String(scale));
@@ -554,17 +610,17 @@
   function syncQueueToAndroid() {
     if (!isAndroidNative() || !window.AndroidBridge.syncQueue) return;
     try {
-      const compact = state.queue.slice(0, 150).map((t) => ({
+      const compact = state.queue.map((t) => ({
         id: t.id,
         title: t.title || "Трек",
         artist: artistNames(t),
         album: t.albums?.[0]?.title || "",
-        coverUrl: `${window.location.origin}${coverUrl(t.coverUri, "600x600")}`,
+        coverUrl: t.coverUri ? coverUrl(t.coverUri, "600x600") : "",
         durationMs: Number(t.durationMs || 0),
         liked: state.likedIds.has(t.id),
       }));
       window.AndroidBridge.syncQueue(
-        window.location.origin,
+        engineBase,
         JSON.stringify(compact),
         state.queueIndex,
         state.repeat,
@@ -572,7 +628,8 @@
         state.vibeSessionId || "",
         state.vibeSeed || ""
       );
-    } catch {}
+      state.mirroredQueue = state.queue;
+    } catch { state.mirroredQueue = null; }
   }
 
   function buildPlaybackSnapshotPayload() {
@@ -593,10 +650,11 @@
   }
 
   function flushPendingSavesKeepalive() {
+    if (leavingSession) return;
     if (pendingSettingsDirty) {
       pendingSettingsDirty = false;
       clearTimeout(saveSettingsTimer);
-      fetch("/api/settings", {
+      fetch(engineBase + "/api/settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(state.settings),
@@ -606,7 +664,7 @@
     if ((pendingPlaybackDirty || state.isPlaying) && state.queue.length && state.queueIndex >= 0) {
       pendingPlaybackDirty = false;
       clearTimeout(persistStateTimer);
-      fetch("/api/playback-state", {
+      fetch(engineBase + "/api/playback-state", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: buildPlaybackSnapshotPayload(),
@@ -650,7 +708,7 @@
     $("btn-shuffle").classList.toggle("active", state.shuffle);
     $("btn-repeat").classList.toggle("active", state.repeat !== "off");
     $("repeat-one-badge").classList.toggle("hidden", state.repeat !== "one");
-    $("btn-fp-speed").textContent = `${SPEEDS[state.speedIdx]}x`;
+    displayEffects();
 
     renderPlayerUI(false);
     renderQueue();
@@ -722,7 +780,7 @@
     if (!nextTrackObj || !nextTrackObj.id || nextTrackObj.id === lastPrefetchedId) return;
     lastPrefetchedId = nextTrackObj.id;
     const net = getNetType();
-    fetch(`/api/prefetch/${encodeURIComponent(nextTrackObj.id)}?net=${net}`, { method: "POST" }).catch(() => {});
+    fetch(engineBase + `/api/prefetch/${encodeURIComponent(nextTrackObj.id)}?net=${net}`, { method: "POST" }).catch(() => {});
   }
 
   async function playCurrentIndex(resumePosMs = 0) {
@@ -750,7 +808,11 @@
     updateNextVibeArtists();
     updateCoverPalette(track.coverUri);
     loadLyricsForTrack(track);
-    syncQueueToAndroid();
+    if (isAndroidNative() && state.mirroredQueue === state.queue && window.AndroidBridge.setQueueCursor) {
+      window.AndroidBridge.setQueueCursor(state.queueIndex, String(track.id));
+    } else {
+      syncQueueToAndroid();
+    }
     schedulePersistPlaybackState();
 
     // Record in persistent listening history
@@ -793,8 +855,8 @@
         ? "PREVIEW 30s"
         : `${meta.codec.toUpperCase()} · ${meta.bitrateKbps}k${net === "cellular" ? " · 4G" : ""}`;
 
-    const fullStreamUrl = `${window.location.origin}${meta.streamUrl}`;
-    const fullCoverUrl = `${window.location.origin}${coverUrl(track.coverUri, "600x600")}`;
+    const fullStreamUrl = engineBase + meta.streamUrl;
+    const fullCoverUrl = track.coverUri ? coverUrl(track.coverUri, "600x600") : "";
 
     if (isAndroidNative()) {
       window.AndroidBridge.playTrack(
@@ -805,16 +867,15 @@
         track.albums?.[0]?.title || "",
         fullCoverUrl,
         Number(state.durationMs || 0),
-        state.likedIds.has(track.id)
+        state.likedIds.has(track.id),
+        Math.floor(resumePosMs)
       );
-      window.AndroidBridge.setPlaybackSpeed?.(SPEEDS[state.speedIdx]);
-      if (resumePosMs > 1000) {
-        setTimeout(() => { if (gen === state.playGen) seekToMs(resumePosMs); }, 450);
-      }
+      window.AndroidBridge.setTrackEffects(fx.bass, fx.room, fx.pitch, effectiveRate());
       updatePlayButtons();
     } else {
       webAudio.src = fullStreamUrl;
-      webAudio.playbackRate = SPEEDS[state.speedIdx];
+      webAudio.preservesPitch = fx.pitch === 1;
+      webAudio.playbackRate = effectiveRate();
       if (resumePosMs > 1000) {
         webAudio.addEventListener("loadedmetadata", () => {
           if (gen === state.playGen) webAudio.currentTime = resumePosMs / 1000;
@@ -835,7 +896,9 @@
       });
     }
 
-    setTimeout(prefetchNextInQueue, 900);
+    setTimeout(() => {
+      if (gen === state.playGen) prefetchNextInQueue();
+    }, 900);
 
     if (state.isVibeMode) {
       api("/api/vibe/feedback", {
@@ -895,6 +958,7 @@
       if (artists.length >= 3) break;
     }
     const box = $("vibe-next-artists");
+    $("vibe-next-label").hidden = !artists.length;
     if (!artists.length) {
       box.textContent = "Персональные рекомендации";
       return;
@@ -999,6 +1063,8 @@
   }
 
   async function startMyVibe(seed = null, customTitle = "Моя волна") {
+    if ($("btn-vibe-play").getAttribute("aria-busy") === "true") return;
+    $("btn-vibe-play").setAttribute("aria-busy", "true");
     $("vibe-play-icon").classList.add("hidden");
     $("vibe-spinner").classList.remove("hidden");
     try {
@@ -1028,6 +1094,7 @@
         showToast("Нет подключения к сети");
       }
     } finally {
+      $("btn-vibe-play").removeAttribute("aria-busy");
       $("vibe-spinner").classList.add("hidden");
       $("vibe-play-icon").classList.remove("hidden");
     }
@@ -1094,7 +1161,7 @@
   window.__onNativeTrackSync = function (trackId, idx, liked) {
     if (!trackId) return;
     if (liked) state.likedIds.add(trackId);
-    if (state.currentTrack?.id === trackId) return;
+    if (state.currentTrack?.id === trackId && state.queueIndex === idx) return;
     const foundIdx = idx >= 0 && idx < state.queue.length && state.queue[idx].id === trackId
       ? idx
       : state.queue.findIndex((t) => t.id === trackId);
@@ -1186,10 +1253,7 @@
     const res = await api("/api/auth/token", { method: "POST", body: JSON.stringify({ token }) });
     if (res.ok && res.data?.ok) {
       haptic("confirm");
-      showToast("Вы вошли в Яндекс Музыку");
-      state.collection.loadedAt = 0;
-      await bootstrap();
-      if (state.tab === "collection") await loadCollection(true);
+      resetSession();
     } else {
       showToast(res.data?.error || "Ошибка авторизации");
     }
@@ -1211,6 +1275,7 @@
     if ($("player-menu-sheet").classList.contains("open")) { $("player-menu-sheet").classList.remove("open"); return true; }
     if (state.settingsOpen) { setSettingsOpen(false); return true; }
     if ($("player-sheet").classList.contains("open")) {
+      if (fx.open) { fx.close(); return true; }
       if (state.playerView !== "art") { setPlayerView("art"); return true; }
       setPlayerOpen(false);
       return true;
@@ -1221,11 +1286,13 @@
   };
 
   function setPlayerOpen(open) {
+    if (!open && fx.open) fx.close();
     state.playerOpen = !!open;
     const sheet = $("player-sheet");
     sheet.style.transform = "";
     sheet.classList.remove("dragging");
     sheet.classList.toggle("open", state.playerOpen);
+    document.body.classList.toggle("player-active", state.playerOpen);
     window.LiquidOptics?.setPlayerOpen(state.playerOpen);
     if (state.playerOpen) {
       lastPctFp = -1;
@@ -1314,7 +1381,9 @@
     $("main-play-svg").innerHTML = svg;
     $("main-play-svg").classList.toggle("hidden", state.isBuffering);
     $("fp-play-spinner").classList.toggle("hidden", !state.isBuffering);
-    $("vibe-play-icon").innerHTML = state.isPlaying && state.isVibeMode ? PAUSE_SVG : PLAY_SVG;
+    const vibePlaying = state.isPlaying && state.isVibeMode;
+    $("vibe-play-icon").innerHTML = vibePlaying ? PAUSE_SVG : PLAY_SVG;
+    $("btn-vibe-play").setAttribute("aria-label", vibePlaying ? "Приостановить Мою волну" : "Включить Мою волну");
 
     if (prevPlayBtnState !== null && prevPlayBtnState !== state.isPlaying) {
       triggerAnim($("main-play-svg"), "icon-pop");
@@ -1339,6 +1408,7 @@
       }
       return;
     }
+    if (fx.open && !force) return;
     if (!state.seeking && (force || Math.abs(pct - lastPctFp) >= 0.0004)) {
       lastPctFp = pct;
       if (elM3Played) elM3Played.style.transform = `scaleX(${pct.toFixed(4)})`;
@@ -1370,22 +1440,22 @@
     } else {
       mini.classList.remove("hidden");
     }
-    $("mini-cover").src = coverUrl(tr.coverUri, "200x200");
+    setTrackArt("mini-cover", tr, "200x200");
     $("mini-title").textContent = tr.title;
     $("mini-artist").textContent = artistNames(tr);
-    $("fp-cover-img").src = coverUrl(tr.coverUri, "1000x1000");
+    setTrackArt("fp-cover-img", tr, "1000x1000");
     $("fp-title").textContent = tr.title;
     $("fp-artist").textContent = artistNames(tr);
     $("fp-source-title").textContent = state.sourceTitle || "Моя волна";
     $("fp-source-sub").textContent = `Трек ${state.queueIndex + 1} из ${Math.max(1, state.queue.length)}`;
     $("pmenu-title").textContent = tr.title;
     $("pmenu-artist-sub").textContent = artistNames(tr);
-    $("pmenu-cover").src = coverUrl(tr.coverUri, "200x200");
+    setTrackArt("pmenu-cover", tr, "200x200");
 
     if (trackChanged) {
       triggerAnim(document.querySelector(".mini-meta"), "swap");
-      if (state.lastNavDir > 0) triggerAnim($("fp-cover-box"), "swap-next");
-      else if (state.lastNavDir < 0) triggerAnim($("fp-cover-box"), "swap-prev");
+      if (state.lastNavDir > 0 && !$("fp-cover-box").classList.contains("dragging")) triggerAnim($("fp-cover-box"), "swap-next");
+      else if (state.lastNavDir < 0 && !$("fp-cover-box").classList.contains("dragging")) triggerAnim($("fp-cover-box"), "swap-prev");
       state.lastNavDir = 0;
     }
 
@@ -1504,9 +1574,10 @@
     $("btn-fp-lyrics").classList.toggle("active", state.playerView === "lyrics");
     $("btn-fp-queue").classList.toggle("active", state.playerView === "queue");
     if (state.playerView === "queue") {
+      renderQueue();
       requestAnimationFrame(() => {
         const curRow = $("queue-list").querySelector(".track-row.playing");
-        curRow?.scrollIntoView({ behavior: "smooth", block: "center" });
+        curRow?.scrollIntoView({ behavior: "instant", block: "center" });
       });
     }
     if (state.playerView === "lyrics") {
@@ -1615,7 +1686,7 @@
     showToast(`Скачивание: ${track.title}`);
     const res = await api("/api/downloads/track", { method: "POST", body: JSON.stringify({ track, net }) });
     if (!res.ok && res.data?.error) showToast(res.data.error);
-    else if (isAndroidNative()) window.AndroidBridge.notifyDownloadsStarted?.(window.location.origin);
+    else if (isAndroidNative()) window.AndroidBridge.notifyDownloadsStarted?.(engineBase);
   }
 
   async function downloadBatch(tracks) {
@@ -1629,7 +1700,7 @@
     showToast(`В очереди загрузки: ${tracks.length} треков`);
     const res = await api("/api/downloads/batch", { method: "POST", body: JSON.stringify({ tracks, net }) });
     if (!res.ok && res.data?.error) showToast(res.data.error);
-    else if (isAndroidNative()) window.AndroidBridge.notifyDownloadsStarted?.(window.location.origin);
+    else if (isAndroidNative()) window.AndroidBridge.notifyDownloadsStarted?.(engineBase);
   }
 
   // =========================================================================
@@ -1640,7 +1711,7 @@
     haptic("tick");
     state.contextTrack = track;
     state.contextPlaylistInfo = playlistInfo;
-    $("tmenu-cover").src = coverUrl(track.coverUri, "200x200");
+    setTrackArt("tmenu-cover", track, "200x200");
     $("tmenu-title").textContent = track.title || "Трек";
     $("tmenu-artist-sub").textContent = artistNames(track);
     const hasArt = !!track.artists?.[0]?.id;
@@ -1697,14 +1768,12 @@
   }
 
   // =========================================================================
-  // Rendering Lists & Cards (Progressive 80-Row Chunking + Event Delegation!)
+  // Lists and cards
   // =========================================================================
   function buildTrackRowHtml(t, idx, { showRank, allowDeleteOffline, isQueue }) {
     const playing = state.currentTrack && state.currentTrack.id === t.id;
     const liked = state.likedIds.has(t.id) || t.liked;
-    const staggerAttr = idx < 10 && !isQueue
-      ? ` class="track-row stagger-in ${playing ? "playing" : ""}" style="--stagger-i:${idx}"`
-      : ` class="track-row ${playing ? "playing" : ""}"`;
+    const staggerAttr = ` class="track-row ${playing ? "playing" : ""}"`;
     const dur = t.durationMs > 0 ? `<span class="track-dur">${fmtTime(t.durationMs)}</span>` : "";
 
     let actionsHtml = "";
@@ -1726,7 +1795,7 @@
       <div${staggerAttr} data-idx="${idx}" data-tid="${esc(t.id)}">
         ${showRank ? `<span class="track-rank">${t.chartPosition || idx + 1}</span>` : ""}
         <div class="track-thumb-wrap">
-          <img class="track-thumb" loading="lazy" decoding="async" src="${coverUrl(t.coverUri, "200x200")}" alt="" />
+          <img class="track-thumb" loading="${idx < 8 ? "eager" : "lazy"}" decoding="async" src="${trackCoverUrl(t.coverUri, "200x200")}" alt="" />
           ${playing ? '<div class="eq-bars"><i></i><i></i><i></i></div>' : ""}
         </div>
         <div class="track-info">
@@ -1747,6 +1816,9 @@
     tracks,
     { showRank = false, source = "Чарт", allowDeleteOffline = false, isQueue = false, playlistInfo = null } = {}
   ) {
+    for (const row of activePlayingRows) {
+      if (!row.isConnected || container.contains(row)) activePlayingRows.delete(row);
+    }
     if (container._ymChunkObs) {
       container._ymChunkObs.disconnect();
       container._ymChunkObs = null;
@@ -1759,38 +1831,45 @@
     const opts = { showRank, allowDeleteOffline, isQueue };
     container._ymTrackState = { tracks, source, allowDeleteOffline, isQueue, playlistInfo };
 
-    const CHUNK = 80;
-    let rendered = Math.min(CHUNK, tracks.length);
-    let html = "";
-    for (let i = 0; i < rendered; i++) html += buildTrackRowHtml(tracks[i], i, opts);
-    container.innerHTML = html;
-
-    // Progressive IntersectionObserver chunking keeps 2000+ track playlists at <3ms paint & 120 FPS!
-    if (rendered < tracks.length && typeof IntersectionObserver !== "undefined") {
-      const sentinel = document.createElement("div");
-      sentinel.className = "list-sentinel";
-      sentinel.style.height = "1px";
-      container.appendChild(sentinel);
-
-      const obs = new IntersectionObserver((entries) => {
-        if (!entries[0]?.isIntersecting) return;
-        const end = Math.min(rendered + CHUNK, tracks.length);
-        let chunkHtml = "";
-        for (let i = rendered; i < end; i++) chunkHtml += buildTrackRowHtml(tracks[i], i, opts);
-        rendered = end;
-        sentinel.insertAdjacentHTML("beforebegin", chunkHtml);
-        if (rendered >= tracks.length) {
-          obs.disconnect();
-          sentinel.remove();
-          container._ymChunkObs = null;
-        }
-      }, { rootMargin: "420px" });
-      obs.observe(sentinel);
-      container._ymChunkObs = obs;
+    // Reserve the entire scroll range. Only materialize blocks near the viewport.
+    const blockSize = 16;
+    function populate(block, first, end) {
+      let html = "";
+      for (let i = first; i < end; i++) html += buildTrackRowHtml(tracks[i], i, opts);
+      block.innerHTML = html;
+      block.querySelectorAll(".track-row.playing").forEach(row => activePlayingRows.add(row));
     }
-
-    // Track currently playing nodes in activePlayingRows set for O(1) highlight transitions
-    container.querySelectorAll(".track-row.playing").forEach((r) => activePlayingRows.add(r));
+    if (tracks.length <= 48 || !window.IntersectionObserver) {
+      populate(container, 0, tracks.length);
+    } else {
+      const root = container.closest(".queue-scroll, .detail-scroll, .main-viewport");
+      const obs = new IntersectionObserver(entries => {
+        if (container._ymChunkObs !== obs) return;
+        for (const {target, isIntersecting} of entries) {
+          if (isIntersecting && !target.firstChild) {
+            const start = Number(target.dataset.start);
+            populate(target, start, Math.min(start + blockSize, tracks.length));
+          } else if (!isIntersecting && target.firstChild && !target.contains(document.activeElement)) {
+            target.querySelectorAll(".playing").forEach(row => activePlayingRows.delete(row));
+            target.textContent = "";
+          }
+        }
+      }, { root, rootMargin: "2200px 0px" });
+      container._ymChunkObs = obs;
+      const blocks = document.createDocumentFragment();
+      for (let i = 0; i < tracks.length; i += blockSize) {
+        const block = document.createElement("div");
+        block.className = "track-block";
+        block.style.setProperty("--rows", Math.min(blockSize, tracks.length - i));
+        block.dataset.start = i;
+        if (i === 0 || (isQueue && Math.floor(state.queueIndex / blockSize) === i / blockSize)) {
+          populate(block, i, Math.min(i + blockSize, tracks.length));
+        }
+        blocks.appendChild(block);
+        obs.observe(block);
+      }
+      container.replaceChildren(blocks);
+    }
 
     if (!container._ymDelegated) {
       container._ymDelegated = true;
@@ -1917,7 +1996,7 @@
       <div class="lg album-card${!isGrid && idx < 6 ? " stagger-in" : ""}"${!isGrid && idx < 6 ? ` style="--stagger-i:${idx}"` : ""} data-idx="${idx}">
         <div class="lg-lens"></div><div class="lg-tint"></div><div class="lg-caustic"></div>
         <div class="lg-body album-card-body">
-          <img class="album-cover" loading="lazy" decoding="async" src="${coverUrl(item.coverUri, "400x400")}" alt="" />
+          <img class="album-cover" loading="${idx < 4 ? "eager" : "lazy"}" decoding="async" src="${coverUrl(item.coverUri, "400x400")}" alt="" />
           <div class="album-title">${esc(item.title)}</div>
           <div class="album-sub">${
             isPlaylist
@@ -1972,6 +2051,7 @@
 
   function renderQueue() {
     $("queue-count-lbl").textContent = String(state.queue.length);
+    if (state.playerView !== "queue") return;
     renderTrackRows($("queue-list"), state.queue, { source: state.sourceTitle, isQueue: true });
   }
 
@@ -2221,6 +2301,10 @@
   async function refreshAccountBackground() {
     const res = await api("/api/account");
     if (!res.ok || !res.data) return;
+    if (state.account.authenticated && res.data.account && !res.data.account.authenticated) {
+      resetSession();
+      return;
+    }
     if (res.data.account) state.account = res.data.account;
     if (Array.isArray(res.data.likedIds)) state.likedIds = new Set(res.data.likedIds);
     if (Array.isArray(res.data.likedAlbumIds)) state.likedAlbumIds = new Set(res.data.likedAlbumIds);
@@ -2234,7 +2318,7 @@
   }
 
   async function bootstrap() {
-    const homePromise = loadHome();
+    const homePromise = api("/api/home");
     const res = await api("/api/bootstrap");
     if (res.ok && res.data) {
       state.account = res.data.account || { authenticated: false };
@@ -2256,9 +2340,9 @@
       if (!state.currentTrack && res.data.playbackState) {
         restorePlaybackState(res.data.playbackState);
       }
-      if (res.data.cacheStats) renderCacheStats(res.data.cacheStats);
+      if (res.data.cachedHome && !state.home.chartTracks.length) paintHome(res.data.cachedHome);
     }
-    await homePromise;
+    await loadHome(homePromise);
     // Sync live account & likes asynchronously after first paint (never stalls cold start!)
     refreshAccountBackground();
   }
@@ -2304,7 +2388,7 @@
     if (res.ok && res.data) renderCacheStats(res.data);
 
     const diagEl = $("diag-box");
-    const perf = window.LiquidOptics?.getPerfStats?.() || { fps: 0, avgMs: 0, p95Ms: 0, jankCount: 0, activeTier: 2, mode: "auto", renderer: "WebGL", vibeRes: "" };
+    const perf = window.LiquidOptics?.getPerfStats?.() || { fps: 0, avgMs: 0, p95Ms: 0, jankCount: 0, activeTier: 2, mode: "auto", renderer: "Canvas2D", vibeRes: "" };
     const tierLbl = perf.activeTier === 2 ? "Макс" : perf.activeTier === 1 ? "Лайт" : "Эко";
     const renLbl = perf.renderer ? `${perf.renderer}${perf.vibeRes ? " " + perf.vibeRes : ""}` : "";
     const perfLine = perf.fps
@@ -2323,7 +2407,7 @@
           ? "Работа в фоне: без ограничений ✓"
           : "Работа в фоне (батарея) — настроить";
         lastDiagPlainText =
-          `Яндекс Музыка Rust v1.0.4\n` +
+          `Яндекс Музыка Rust v1.0.5\n` +
           `Устройство: ${d.model} · Android ${d.androidVer}\n` +
           `Экран: ${d.refreshHz || 60} Гц · ${perfLine}\n` +
           `ОЗУ свободно: ${fmtStorageMb(d.ramAvailMb)} / ${fmtStorageMb(d.ramTotalMb)} · Сеть: ${d.network}\n` +
@@ -2338,12 +2422,15 @@
       } catch {}
     }
     $("row-battery-opt").classList.add("hidden");
-    lastDiagPlainText = `Яндекс Музыка Rust v1.0.4 · Web / Desktop\nСеть: ${getNetType()} · ${perfLine}\n${errLine}`;
+    lastDiagPlainText = `Яндекс Музыка Rust v1.0.5 · Web / Desktop\nСеть: ${getNetType()} · ${perfLine}\n${errLine}`;
     diagEl.innerHTML = `Режим: Web / Desktop · Сеть: ${esc(getNetType())}<br>${esc(perfLine)}<br>${esc(errLine)}`;
   }
 
-  async function loadHome() {
-    const res = await api("/api/home");
+  let feedRequest = 0;
+  async function loadHome(request = api("/api/home")) {
+    const seq = ++feedRequest;
+    const res = await request;
+    if (seq !== feedRequest || leavingSession) return;
     if (!res.ok || !res.data || res.data.offline) {
       $("home-offline-card").classList.remove("hidden");
       if (!state.home.chartTracks.length) {
@@ -2353,16 +2440,32 @@
       return;
     }
     $("home-offline-card").classList.add("hidden");
-    state.home = res.data;
+    const commit = () => {
+      if (seq === feedRequest && !leavingSession) paintHome(res.data);
+    };
+    window.LiquidOptics.whenStill(commit);
+  }
 
-    $("chart-title").textContent = res.data.chartTitle || "Чарт";
-    renderTrackRows($("chart-list"), res.data.chartTracks || [], { showRank: true, source: "Чарт" });
-    renderAlbumCards($("releases-row"), res.data.newReleases || []);
+  function paintHome(data) {
+    $("view-home").classList.remove("awaiting-feed");
+    const previous = state.home;
+    state.home = data;
+    const same = (a,b) => a?.length && a.length === b?.length &&
+      a.every((t,i) => t.id === b[i].id && t.title === b[i].title && t.coverUri === b[i].coverUri &&
+        t.liked === b[i].liked && t.offline === b[i].offline && t.trackCount === b[i].trackCount &&
+        t.artists?.[0]?.name === b[i].artists?.[0]?.name);
 
-    const pPl = res.data.personalPlaylists || [];
+
+    $("chart-title").textContent = data.chartTitle || "Чарт";
+    if (!same(previous.chartTracks, data.chartTracks)) {
+      renderTrackRows($("chart-list"), data.chartTracks || [], { showRank: true, source: "Чарт" });
+    }
+    if (!same(previous.newReleases, data.newReleases)) renderAlbumCards($("releases-row"), data.newReleases || []);
+
+    const pPl = data.personalPlaylists || [];
     if (pPl.length) {
       $("section-personal").classList.remove("hidden");
-      renderAlbumCards($("personal-row"), pPl, true);
+      if (!same(previous.personalPlaylists, pPl)) renderAlbumCards($("personal-row"), pPl, true);
     } else {
       $("section-personal").classList.add("hidden");
     }
@@ -2607,8 +2710,7 @@
     clearTimeout(wsReconnectTimer);
     wsReconnectTimer = null;
     if (wsConn && wsConn.readyState <= 1) return;
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    const ws = new WebSocket(engineBase.replace(/^http/, "ws") + "/ws");
     wsConn = ws;
     ws.onopen = () => {
       wsReconnectDelay = 3000;
@@ -2756,107 +2858,6 @@
   // =========================================================================
   // OpenStation Device Code OAuth (ya.ru/device)
   // =========================================================================
-  function createDeviceLogin(render) {
-    let generation = 0, timer = null, controller = null, triggerPoll = null;
-    const stop = () => {
-      generation++;
-      clearTimeout(timer);
-      timer = null;
-      triggerPoll = null;
-      if (controller) { try { controller.abort(); } catch {} controller = null; }
-    };
-    const cancel = () => { stop(); render("idle"); };
-    const pollNow = () => {
-      if (triggerPoll && !controller) {
-        clearTimeout(timer);
-        timer = null;
-        triggerPoll();
-      }
-    };
-
-    async function post(action, body) {
-      const current = (controller = new AbortController());
-      const timeout = setTimeout(() => current.abort(), 20000);
-      try {
-        const res = await fetch(`/api/auth/device/${action}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-          signal: current.signal,
-        });
-        const text = await res.text();
-        let data = {};
-        try { data = JSON.parse(text); } catch {}
-        if (!res.ok) {
-          const err = new Error(data.error || `HTTP ${res.status}`);
-          err.status = res.status;
-          err.reason = data.reason || "";
-          throw err;
-        }
-        return data;
-      } finally {
-        clearTimeout(timeout);
-        if (current === controller) controller = null;
-      }
-    }
-
-    async function start() {
-      stop();
-      const id = generation;
-      const active = () => id === generation;
-      const finish = (phase, data) => { if (active()) { stop(); render(phase, data); } };
-      render("starting");
-      try {
-        const response = await post("start", {});
-        if (!active()) return;
-        const code = String(response.user_code || "").trim();
-        const device = String(response.device_code || "");
-        if (!code || !device) throw new Error(response.error || "Яндекс не прислал код. Повторите попытку.");
-        const until = Date.now() + Math.max(1, Number(response.expires_in) || 300) * 1000;
-        let interval = Math.max(3, Number(response.interval) || 5) * 1000;
-        let failures = 0;
-        let verifyUrl = "https://ya.ru/device";
-        try {
-          const u = new URL(response.verification_url || verifyUrl);
-          if (["https://ya.ru", "https://yandex.ru", "https://oauth.yandex.ru", "https://passport.yandex.ru"].includes(u.origin)) {
-            verifyUrl = u.href;
-          }
-        } catch {}
-        render("waiting", { code, url: verifyUrl });
-
-        const scheduleNext = () => {
-          if (active()) timer = setTimeout(poll, Math.max(0, Math.min(interval, until - Date.now())));
-        };
-        async function poll() {
-          if (!active()) return;
-          if (Date.now() >= until) return finish("error", new Error("Срок действия кода истёк. Запросите новый."));
-          try {
-            const result = await post("poll", { device_code: device });
-            if (!active()) return;
-            if (result.status === "authorized") return finish("authorized", result);
-            if (result.status !== "pending") return finish("error", new Error(result.error || "Яндекс не подтвердил вход."));
-            if (result.error === "slow_down") interval = Math.min(20000, interval + 5000);
-            if (failures) render("restored");
-            failures = 0;
-          } catch (error) {
-            if (!active()) return;
-            if ((error.status && error.status < 500 && error.status !== 429) || ++failures > 3) {
-              return finish("error", error);
-            }
-            render("reconnecting");
-            if (error.status === 429) interval = Math.min(20000, interval + 5000);
-          }
-          scheduleNext();
-        }
-        triggerPoll = poll;
-        scheduleNext();
-      } catch (error) {
-        finish("error", error);
-      }
-    }
-    return { start, cancel, pollNow };
-  }
-
   let currentDeviceCode = "";
   let currentDeviceUrl = "https://ya.ru/device";
   const formatDeviceCode = (raw) => {
@@ -2864,7 +2865,7 @@
     return c.length === 8 ? `${c.slice(0, 4)} ${c.slice(4)}` : c;
   };
 
-  const deviceLogin = createDeviceLogin(async (phase, data) => {
+  const deviceLogin = window.createDeviceLogin(engineBase, async (phase, data) => {
     const codeEl = $("device-auth-code");
     const statusEl = $("device-auth-status");
     const actionsEl = $("device-auth-actions");
@@ -2901,10 +2902,7 @@
       statusEl.textContent = "Вход подтверждён!";
       $("device-auth-modal").classList.remove("open");
       haptic("confirm");
-      showToast("Вы вошли в Яндекс Музыку");
-      state.collection.loadedAt = 0;
-      await bootstrap();
-      if (state.tab === "collection") await loadCollection(true);
+      resetSession();
     }
   });
 
@@ -2918,8 +2916,7 @@
     $("device-auth-modal").classList.remove("open");
   }
   function startOAuthLogin() {
-    if (isAndroidNative() && window.AndroidBridge.openOAuthLogin) window.AndroidBridge.openOAuthLogin();
-    else openDeviceAuthModal();
+    openDeviceAuthModal();
   }
 
   // =========================================================================
@@ -2963,6 +2960,81 @@
   // =========================================================================
   // Event Bindings
   // =========================================================================
+  let webRack = null;
+  const fx = window.createEffectPicker({
+    haptic,
+    onChange: applyEffects,
+    onSpeedTap() {
+      state.speedIdx = (state.speedIdx + 1) % SPEEDS.length;
+      triggerAnim($("btn-fp-speed"), "icon-pop");
+      schedulePersistPlaybackState();
+    },
+  });
+  const effectiveRate = () => fx.pitch !== 1 ? fx.pitch : SPEEDS[state.speedIdx];
+
+  function applyWebRack() {
+    webAudio.preservesPitch = fx.pitch === 1;
+    webAudio.playbackRate = effectiveRate();
+    if (!webRack && !fx.bass && !fx.room) return;
+    if (!webRack) {
+      const ac = new AudioContext();
+      const bass = ac.createBiquadFilter(), room = ac.createConvolver(), wet = ac.createGain();
+      bass.type = "lowshelf";
+      bass.frequency.value = 140;
+      wet.gain.value = 0;
+      const impulse = ac.createBuffer(2, Math.floor(ac.sampleRate * 1.25), ac.sampleRate);
+      for (let ch = 0; ch < 2; ch++) {
+        const data = impulse.getChannelData(ch);
+        for (let i = 0; i < data.length; i++) data[i] = (2 * Math.random() - 1) * (1 - i/data.length) ** 3;
+      }
+      room.buffer = impulse;
+      ac.createMediaElementSource(webAudio).connect(bass);
+      bass.connect(ac.destination);
+      wet.connect(ac.destination);
+      webRack = { ac, bass, room, wet, connected:false };
+    }
+    const {ac, bass, room, wet} = webRack;
+    if (ac.state === "suspended") ac.resume().catch(() => showToast("Коснитесь экрана для включения звука"));
+    bass.gain.setTargetAtTime(fx.bass * .09, ac.currentTime, .02);
+    if (!!fx.room !== webRack.connected) {
+      if (fx.room) {
+        bass.connect(room);
+        room.connect(wet);
+      } else {
+        bass.disconnect(room);
+        room.disconnect();
+      }
+      webRack.connected = !!fx.room;
+    }
+    wet.gain.setTargetAtTime(fx.room / 100, ac.currentTime, .02);
+  }
+
+  function displayEffects() {
+    $("btn-fp-speed").textContent = effectiveRate().toString().replace(".", ",") + "×";
+  }
+  function applyEffects() {
+    state.playbackRate = effectiveRate();
+    state.syncAnchorPosMs = state.positionMs;
+    state.syncAnchorPerfMs = performance.now();
+    if (isAndroidNative()) {
+      window.AndroidBridge.setTrackEffects(fx.bass, fx.room, fx.pitch, effectiveRate());
+    } else {
+      try { applyWebRack(); } catch {
+        fx.unavailable("bass");
+        fx.unavailable("room");
+        showToast("Аудиоэффекты недоступны в этом браузере");
+      }
+    }
+    displayEffects();
+  }
+  window.__onEffectUnavailable = (name) => {
+    fx.unavailable(name);
+    displayEffects();
+    const label = {pitch:"Смена высоты тона", room:"Реверберация", bass:"Усиление баса"}[name];
+    showToast((label || "Эффект") + " — устройство не поддерживает");
+    if (name === "pitch") window.AndroidBridge?.setPlaybackSpeed?.(effectiveRate());
+  };
+
   function bindEvents() {
     const mainScroll = $("main-scroll");
     mainScroll.addEventListener("scroll", () => {
@@ -3195,20 +3267,23 @@
     $("btn-close-settings").addEventListener("click", () => setSettingsOpen(false));
 
     // Моя волна: Play, double-tap toggles like, clickable next artists, Tuning sheet
-    $("btn-vibe-play").addEventListener("click", () => {
-      if (state.isVibeMode && state.currentTrack) togglePlayPause();
-      else { haptic("tick"); startMyVibe(); }
-    });
-    let lastVibeTap = 0;
-    $("vibe-stage").addEventListener("click", (e) => {
-      if (e.target.closest("button")) return;
-      const now = Date.now();
-      if (now - lastVibeTap < 320 && state.currentTrack) {
-        const want = !state.likedIds.has(state.currentTrack.id);
-        spawnVibeHeart(e.clientX, e.clientY, want);
-        toggleLike(state.currentTrack.id, want);
-      }
-      lastVibeTap = now;
+    let waveTapTimer = 0;
+    $("btn-vibe-play").addEventListener("click", e => {
+      const play = () => {
+        waveTapTimer = 0;
+        if (state.isVibeMode && state.currentTrack) togglePlayPause();
+        else { haptic(); startMyVibe(); }
+      };
+      if (waveTapTimer) {
+        clearTimeout(waveTapTimer);
+        waveTapTimer = 0;
+        if (state.currentTrack) {
+          const want = !state.likedIds.has(state.currentTrack.id);
+          spawnVibeHeart(e.clientX, e.clientY, want);
+          toggleLike(state.currentTrack.id, want);
+        }
+      } else if (!state.currentTrack || !e.detail || e.target.closest(".vibe-heading")) play();
+      else waveTapTimer = setTimeout(play, 245);
     });
     $("vibe-next-artists").addEventListener("click", (e) => {
       const chip = e.target.closest(".vibe-artist-chip");
@@ -3624,21 +3699,6 @@
     scrub.addEventListener("pointerup", finishScrub);
     scrub.addEventListener("pointercancel", finishScrub);
 
-    // Playback Speed 0.75x..2x
-    $("btn-fp-speed").addEventListener("click", () => {
-      haptic("tick");
-      state.speedIdx = (state.speedIdx + 1) % SPEEDS.length;
-      const sp = SPEEDS[state.speedIdx];
-      state.playbackRate = sp;
-      state.syncAnchorPosMs = state.positionMs;
-      state.syncAnchorPerfMs = performance.now();
-      $("btn-fp-speed").textContent = `${sp}x`;
-      triggerAnim($("btn-fp-speed"), "icon-pop");
-      if (isAndroidNative()) window.AndroidBridge.setPlaybackSpeed?.(sp);
-      else webAudio.playbackRate = sp;
-      schedulePersistPlaybackState();
-    });
-
     $("btn-fp-lyrics").addEventListener("click", () => { haptic("tick"); setPlayerView("lyrics"); });
     $("btn-fp-queue").addEventListener("click", () => { haptic("tick"); setPlayerView("queue"); });
 
@@ -3817,9 +3877,44 @@
 
     // 1:1 Interactive Drag Down on Fullscreen Player (Also works from Lyrics/Queue at scrollTop == 0!) + Cover Swipe
     const fpSheet = $("player-sheet");
+    const art = $("fp-cover-box");
+    let springId = 0, x = 0, goal = 0, velocity = 0, lastStep = 0, crossed = false;
+    const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
+    function springStep(time) {
+      springId = 0;
+      const dt = Math.min(32, Math.max(1, time - lastStep)) / 1000;
+      lastStep = time;
+      const dragging = fpDragMode === "cover-x";
+      // Damped motion follows the finger with a small lag, then rebounds on release.
+      const k = dragging ? 440 : 290, damping = dragging ? 31 : 19;
+      for (let i = 0; i < 3; i++) {
+        velocity += ((goal - x) * k - velocity * damping) * dt / 3;
+        x += velocity * dt / 3;
+      }
+      if (!dragging && Math.abs(x) < .3 && Math.abs(velocity) < 6) {
+        x = velocity = 0;
+        art.style.transform = "";
+        art.classList.remove("dragging");
+        return;
+      }
+      const stretch = Math.min(.13, Math.abs(velocity) * .00012);
+      const base = art.classList.contains("paused") ? .91 : 1;
+      art.style.transform = `translate3d(${x}px,0,0) rotate(${x*.032}deg) scale(${base+stretch},${base-stretch*.68})`;
+      if (Math.abs(goal-x) > .25 || Math.abs(velocity) > 3) springId = requestAnimationFrame(springStep);
+    }
+    function pullArt(dx) {
+      goal = 146 * Math.tanh(dx / 195);
+      if (reduceMotion.matches) {
+        art.style.transform = dx ? "translateX(" + goal * .45 + "px)" : "";
+        if (!dx) art.classList.remove("dragging");
+      } else if (!springId) {
+        lastStep = performance.now() - 12;
+        springId = requestAnimationFrame(springStep);
+      }
+    }
     let fpDragStartX = 0, fpDragStartY = 0, fpDragStartT = 0, fpDragMode = "";
     fpSheet.addEventListener("touchstart", (e) => {
-      if (e.target.closest(".m3-scrubber, button")) return;
+      if (fx.open || e.target.closest(".m3-scrubber, button")) return;
       const scrollSub = e.target.closest(".lyrics-scroll, .queue-scroll");
       if (scrollSub && scrollSub.scrollTop > 2) return;
       const t = e.touches[0];
@@ -3836,7 +3931,9 @@
       if (fpDragMode === "cover-maybe") {
         if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
           fpDragMode = "cover-x";
-          $("fp-cover-box").classList.add("dragging");
+          crossed = false;
+          art.classList.remove("swap-next", "swap-prev");
+          art.classList.add("dragging");
         } else if (dy > 12 && dy > Math.abs(dx)) {
           fpDragMode = "sheet-y";
           fpSheet.classList.add("dragging");
@@ -3852,7 +3949,9 @@
       if (fpDragMode === "sheet-y") {
         fpSheet.style.transform = `translate3d(0, ${Math.max(0, dy)}px, 0)`;
       } else if (fpDragMode === "cover-x") {
-        $("fp-cover-box").style.transform = `translate3d(${(dx * 0.65).toFixed(1)}px, 0, 0) rotate(${(dx * 0.024).toFixed(2)}deg)`;
+        pullArt(dx);
+        if (!crossed && Math.abs(dx) >= 65) { crossed = true; haptic(); }
+        if (Math.abs(dx) < 48) crossed = false;
       }
     }, { passive: true });
     const endFpDrag = (e) => {
@@ -3865,12 +3964,11 @@
       fpDragMode = "";
       if (mode === "sheet-y") {
         fpSheet.classList.remove("dragging");
-        if (dy > 105 || dy / dt > 0.55) { haptic("tick"); setPlayerOpen(false); }
+        if (e.type !== "touchcancel" && (dy > 105 || dy / dt > 0.55)) { haptic("tick"); setPlayerOpen(false); }
         else fpSheet.style.transform = "";
       } else if (mode === "cover-x") {
-        const box = $("fp-cover-box");
-        box.classList.remove("dragging");
-        box.style.transform = "";
+        pullArt(0);
+        if (e.type === "touchcancel") return;
         const vx = Math.abs(dx) / dt;
         if (dx < -65 || (dx < -30 && vx > 0.45)) nextTrack(false);
         else if (dx > 65 || (dx > 30 && vx > 0.45)) prevTrack();
@@ -3956,16 +4054,6 @@
     $("btn-set-oauth").addEventListener("click", startOAuthLogin);
     $("btn-set-switch").addEventListener("click", startOAuthLogin);
     $("btn-set-token").addEventListener("click", () => $("token-modal").classList.add("open"));
-    $("btn-copy-token").addEventListener("click", async () => {
-      const ok = await openDialog({
-        title: "Скопировать OAuth-токен?",
-        msg: "Токен даёт полный доступ к вашему аккаунту Яндекс Музыки. Никому его не передавайте.",
-        okText: "Скопировать",
-      });
-      if (!ok) return;
-      const res = await api("/api/auth/export");
-      if (res.data?.token && (await copyTextSafe(res.data.token))) showToast("OAuth-токен скопирован");
-    });
     $("btn-logout").addEventListener("click", async () => {
       const ok = await openDialog({
         title: "Выйти из аккаунта?",
@@ -3974,12 +4062,9 @@
         danger: true,
       });
       if (!ok) return;
-      await api("/api/auth/logout", { method: "POST" });
-      if (isAndroidNative()) window.AndroidBridge.clearOAuthCookies?.();
-      state.collection.loadedAt = 0;
-      showToast("Вы вышли из аккаунта");
-      await bootstrap();
-      if (state.tab === "collection") await loadCollection(true);
+      const result = await api("/api/auth/logout", { method: "POST" });
+      if (!result.ok) return showToast("Не удалось выйти. Повторите попытку.");
+      resetSession();
     });
 
     $("opt-auto-quality").addEventListener("change", (e) => saveSettings({ autoBestQuality: e.target.checked }));
@@ -4117,7 +4202,8 @@
     // Desktop & Bluetooth Keyboard Shortcuts
     window.addEventListener("keydown", (e) => {
       const tag = (e.target?.tagName || "").toLowerCase();
-      if (tag === "input" || tag === "textarea") return;
+      if (tag === "input" || tag === "textarea" || e.defaultPrevented) return;
+      if (e.code === "Space" && tag === "button") return;
       if (e.code === "Space") { e.preventDefault(); togglePlayPause(); }
       else if (e.code === "ArrowRight") {
         e.preventDefault();
@@ -4183,7 +4269,6 @@
   bindEvents();
   requestAnimationFrame(() => {
     syncAllIndicators();
-    refreshScrubberWidth();
   });
   connectWebSocket();
   bootstrap();

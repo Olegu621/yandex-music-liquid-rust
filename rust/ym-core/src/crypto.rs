@@ -42,7 +42,14 @@ pub fn sign_yandex_file_info(
     codecs: &[&str],
     transports: &str,
 ) -> Result<String, CryptoError> {
-    let payload = format!("{}{}{}{}{}", ts, track_id, quality, codecs.concat(), transports);
+    let payload = format!(
+        "{}{}{}{}{}",
+        ts,
+        track_id,
+        quality,
+        codecs.concat(),
+        transports
+    );
     let mut mac = HmacSha256::new_from_slice(YANDEX_FILE_INFO_SECRET.as_bytes())
         .map_err(|e| CryptoError::Hmac(e.to_string()))?;
     mac.update(payload.as_bytes());
@@ -83,7 +90,8 @@ pub fn decrypt_yandex_encraw_at_offset(
     hex_key: &str,
     byte_offset: u64,
 ) -> Result<(), CryptoError> {
-    let key_bytes = hex::decode(hex_key.trim()).map_err(|e| CryptoError::InvalidHex(e.to_string()))?;
+    let key_bytes =
+        hex::decode(hex_key.trim()).map_err(|e| CryptoError::InvalidHex(e.to_string()))?;
     if key_bytes.len() != 16 {
         return Err(CryptoError::InvalidKeyLen(key_bytes.len()));
     }
@@ -111,7 +119,10 @@ pub fn sign_musixmatch_url(original_url: &str) -> Result<String, CryptoError> {
     let b64 = base64::engine::general_purpose::STANDARD.encode(sig_bytes);
     let encoded = urlencoding::encode(&b64);
     let sep = if original_url.contains('?') { "&" } else { "?" };
-    Ok(format!("{}{}signature={}&signature_protocol=sha1", original_url, sep, encoded))
+    Ok(format!(
+        "{}{}signature={}&signature_protocol=sha1",
+        original_url, sep, encoded
+    ))
 }
 
 #[cfg(test)]
@@ -120,8 +131,17 @@ mod tests {
 
     #[test]
     fn test_sign_file_info_deterministic() {
-        let codecs = ["flac", "aac", "he-aac", "mp3", "flac-mp4", "aac-mp4", "he-aac-mp4"];
-        let sig = sign_yandex_file_info(1700000000, "159811486", "lossless", &codecs, "encraw").unwrap();
+        let codecs = [
+            "flac",
+            "aac",
+            "he-aac",
+            "mp3",
+            "flac-mp4",
+            "aac-mp4",
+            "he-aac-mp4",
+        ];
+        let sig =
+            sign_yandex_file_info(1700000000, "159811486", "lossless", &codecs, "encraw").unwrap();
         assert_eq!(sig.len(), 43);
         assert!(!sig.ends_with('='));
     }
@@ -129,7 +149,8 @@ mod tests {
     #[test]
     fn test_aes_ctr_roundtrip_and_seek() {
         let key = "00112233445566778899aabbccddeeff";
-        let plain = b"Yandex Liquid Glass Rust Lossless Audio Stream Test Payload 1234567890!".to_vec();
+        let plain =
+            b"Yandex Liquid Glass Rust Lossless Audio Stream Test Payload 1234567890!".to_vec();
         let mut encrypted = plain.clone();
         decrypt_yandex_encraw_in_place(&mut encrypted, key).unwrap();
         assert_ne!(encrypted, plain);

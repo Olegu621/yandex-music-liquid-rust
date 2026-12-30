@@ -31,7 +31,10 @@ pub async fn fetch_lrclib_lyrics(
     let resp = http
         .get(&url)
         .timeout(Duration::from_secs(6))
-        .header("User-Agent", "YandexMusicLiquidRust/1.0.2 (https://github.com/Olegu621)")
+        .header(
+            "User-Agent",
+            "YandexMusicLiquidRust/1.0.2 (https://github.com/Olegu621)",
+        )
         .send()
         .await
         .ok()?;

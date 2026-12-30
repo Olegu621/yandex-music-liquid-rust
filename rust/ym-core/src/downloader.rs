@@ -112,13 +112,23 @@ pub async fn download_track_offline(
         .send()
         .await
         .map_err(|e| {
-            emit("error", 0.0, Some(resolved.codec.clone()), Some(e.to_string()));
+            emit(
+                "error",
+                0.0,
+                Some(resolved.codec.clone()),
+                Some(e.to_string()),
+            );
             e.to_string()
         })?;
 
     if !resp.status().is_success() {
         let msg = format!("Download HTTP {}", resp.status());
-        emit("error", 0.0, Some(resolved.codec.clone()), Some(msg.clone()));
+        emit(
+            "error",
+            0.0,
+            Some(resolved.codec.clone()),
+            Some(msg.clone()),
+        );
         return Err(msg);
     }
 
@@ -133,12 +143,19 @@ pub async fn download_track_offline(
             .join(", ")
     };
 
-    let safe_name = sanitize_filename(&format!("{} - {}", artists_str, track.title));
+    let safe_name = offline_stem(&artists_str, &track.title, &tid);
     let out_path: PathBuf = storage.music_dir.join(format!("{}.{}", safe_name, ext));
-    let tmp_path: PathBuf = storage.music_dir.join(format!("{}.{}.part", safe_name, ext));
+    let tmp_path: PathBuf = storage
+        .music_dir
+        .join(format!("{}.{}.part", safe_name, ext));
 
     let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|e| {
-        emit("error", 0.06, Some(resolved.codec.clone()), Some(e.to_string()));
+        emit(
+            "error",
+            0.06,
+            Some(resolved.codec.clone()),
+            Some(e.to_string()),
+        );
         e.to_string()
     })?;
 
@@ -157,7 +174,12 @@ pub async fn download_track_offline(
 
         let mut buf = chunk_res
             .map_err(|e| {
-                emit("error", last_emit, Some(resolved.codec.clone()), Some(e.to_string()));
+                emit(
+                    "error",
+                    last_emit,
+                    Some(resolved.codec.clone()),
+                    Some(e.to_string()),
+                );
                 e.to_string()
             })?
             .to_vec();
@@ -166,7 +188,12 @@ pub async fn download_track_offline(
             if let Err(e) = decrypt_yandex_encraw_at_offset(&mut buf, hex_key, written) {
                 drop(file);
                 let _ = tokio::fs::remove_file(&tmp_path).await;
-                emit("error", last_emit, Some(resolved.codec.clone()), Some(e.to_string()));
+                emit(
+                    "error",
+                    last_emit,
+                    Some(resolved.codec.clone()),
+                    Some(e.to_string()),
+                );
                 return Err(e.to_string());
             }
         }
@@ -174,7 +201,12 @@ pub async fn download_track_offline(
         if let Err(e) = file.write_all(&buf).await {
             drop(file);
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            emit("error", last_emit, Some(resolved.codec.clone()), Some(e.to_string()));
+            emit(
+                "error",
+                last_emit,
+                Some(resolved.codec.clone()),
+                Some(e.to_string()),
+            );
             return Err(e.to_string());
         }
 
@@ -191,21 +223,34 @@ pub async fn download_track_offline(
     if let Err(e) = file.flush().await {
         drop(file);
         let _ = tokio::fs::remove_file(&tmp_path).await;
-        emit("error", 0.90, Some(resolved.codec.clone()), Some(e.to_string()));
+        emit(
+            "error",
+            0.90,
+            Some(resolved.codec.clone()),
+            Some(e.to_string()),
+        );
         return Err(e.to_string());
     }
     drop(file);
 
     if let Err(e) = tokio::fs::rename(&tmp_path, &out_path).await {
         let _ = tokio::fs::remove_file(&tmp_path).await;
-        emit("error", 0.91, Some(resolved.codec.clone()), Some(e.to_string()));
+        emit(
+            "error",
+            0.91,
+            Some(resolved.codec.clone()),
+            Some(e.to_string()),
+        );
         return Err(e.to_string());
     }
 
     // Download & persist cover art for offline playback (survives Airplane Mode & cache clears!)
     let mut cover_data_600: Option<Vec<u8>> = None;
-    if let Some(uri) = &track.cover_uri {
-        let clean = uri.trim_start_matches("https://").trim_start_matches("http://");
+    if let Some(ref clean) = track
+        .cover_uri
+        .as_deref()
+        .and_then(crate::yandex_api::cdn_cover)
+    {
         let url_600 = format!("https://{}", clean.replace("%%", "600x600"));
         if let Ok(resp) = api.http().get(&url_600).send().await {
             if resp.status().is_success() {
@@ -284,12 +329,20 @@ pub async fn download_track_offline(
         downloaded_at: Utc::now().timestamp(),
     };
 
-    storage.upsert_offline_track(offline.clone()).await;
+    storage
+        .upsert_offline_track(offline.clone())
+        .await
+        .map_err(|e| {
+            emit("error", 0.99, None, Some(e.to_string()));
+            e.to_string()
+        })?;
     emit("done", 1.0, Some(resolved.codec), None);
     Ok(offline)
 }
 
-fn sanitize_filename(name: &str) -> String {
+fn offline_stem(artist: &str, title: &str, id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let name = format!("{artist} - {title}");
     let cleaned: String = name
         .chars()
         .map(|c| match c {
@@ -297,5 +350,19 @@ fn sanitize_filename(name: &str) -> String {
             _ => c,
         })
         .collect();
-    cleaned.trim().chars().take(120).collect()
+    let mut label = cleaned.trim().to_owned();
+    while label.len() > 210 {
+        label.pop();
+    }
+    format!(
+        "{}-{}",
+        label,
+        hex::encode(&Sha256::digest(id.as_bytes())[..12])
+    )
+}
+
+#[test]
+fn same_title_different_recordings() {
+    assert_ne!(offline_stem("X", "Y", "1"), offline_stem("X", "Y", "2"));
+    assert!(offline_stem("X", &"🎧".repeat(200), "2").len() <= 235);
 }

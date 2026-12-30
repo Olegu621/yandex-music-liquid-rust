@@ -1,11 +1,49 @@
 use crate::models::{
-    AccountInfo, AppSettings, CacheStats, CollectionData, LyricsResponse, OfflineTrack,
+    AccountInfo, AppSettings, CacheStats, CollectionData, HomeFeed, LyricsResponse, OfflineTrack,
     PlaybackSnapshot, Track,
 };
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
+
+/// Android supplies a Keystore-backed codec. Desktop sessions stay in RAM.
+pub trait CredentialVault: Send + Sync {
+    fn seal(&self, clear: &str) -> io::Result<String>;
+    fn open(&self, encrypted: &str) -> io::Result<String>;
+}
+
+fn profile_dir(root: &Path, uid: Option<u64>) -> PathBuf {
+    root.join("profiles")
+        .join(uid.map(|v| v.to_string()).unwrap_or_else(|| "guest".into()))
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.create_new(true).write(true).open(&tmp)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
 
 pub fn cover_cache_filename(size: &str, uri: &str) -> String {
     let clean_uri = uri.trim_start_matches('/');
@@ -73,6 +111,9 @@ pub struct AppStorage {
     pub offline_covers_dir: PathBuf,
     pub stream_cache_dir: PathBuf,
     pub lyrics_cache_dir: PathBuf,
+    vault: Option<Arc<dyn CredentialVault>>,
+    // Acquire before taking a snapshot, through committing and publishing it.
+    writer: Mutex<()>,
     token: RwLock<Option<String>>,
     cached_account: RwLock<AccountInfo>,
     settings: RwLock<AppSettings>,
@@ -84,6 +125,14 @@ pub struct AppStorage {
 
 impl AppStorage {
     pub fn new(data_dir: PathBuf, music_dir: PathBuf) -> Self {
+        Self::with_vault(data_dir, music_dir, None).expect("local storage")
+    }
+
+    pub fn with_vault(
+        data_dir: PathBuf,
+        music_dir: PathBuf,
+        vault: Option<Arc<dyn CredentialVault>>,
+    ) -> io::Result<Self> {
         let cover_cache_dir = data_dir.join("cache_covers");
         let offline_covers_dir = data_dir.join("offline_covers");
         let stream_cache_dir = data_dir.join("cache_streams");
@@ -99,8 +148,33 @@ impl AppStorage {
         cleanup_temp_files(&stream_cache_dir);
         cleanup_temp_files(&music_dir);
 
-        let auth_store = Self::read_json::<AuthStore>(&data_dir.join("auth.json"))
-            .unwrap_or_default();
+        let legacy = data_dir.join("auth.json");
+        let secure = data_dir.join("session.enc");
+        let mut auth_store = AuthStore::default();
+        if let Some(codec) = &vault {
+            if secure.exists() {
+                let blob = std::fs::read_to_string(&secure)?;
+                match codec
+                    .open(&blob)
+                    .ok()
+                    .and_then(|v| serde_json::from_str(&v).ok())
+                {
+                    Some(session) => auth_store = session,
+                    None => tracing::warn!("Stored session unavailable, please sign in again"),
+                }
+            } else if let Some(old) = Self::read_json::<AuthStore>(&legacy) {
+                let sealed = codec.seal(&serde_json::to_string(&old)?)?;
+                atomic_write(&secure, sealed.as_bytes())?;
+                auth_store = old;
+            }
+        }
+        // Never attribute the old shared history/collection to a particular UID.
+        // Leave those ambiguous files intact, outside the new profile directories.
+        for old in [legacy, data_dir.join("auth.tmp")] {
+            if old.exists() {
+                std::fs::remove_file(old)?;
+            }
+        }
         let token = auth_store
             .oauth_token
             .map(|t| normalize_oauth_token(&t))
@@ -110,23 +184,22 @@ impl AppStorage {
         } else {
             AccountInfo::default()
         };
-        let settings = Self::read_json::<AppSettings>(&data_dir.join("settings.json"))
-            .unwrap_or_default();
+        let settings =
+            Self::read_json::<AppSettings>(&data_dir.join("settings.json")).unwrap_or_default();
         let mut offline_tracks =
             Self::read_json::<Vec<OfflineTrack>>(&data_dir.join("offline_tracks.json"))
                 .unwrap_or_default();
         // Prune offline entries whose files no longer exist
         offline_tracks.retain(|t| Path::new(&t.file_path).exists());
 
-        let search_history =
-            Self::read_json::<Vec<String>>(&data_dir.join("search_history.json"))
-                .unwrap_or_default();
-        let listening_history =
-            Self::read_json::<Vec<Track>>(&data_dir.join("history.json")).unwrap_or_default();
-        let playback_state =
-            Self::read_json::<PlaybackSnapshot>(&data_dir.join("playback_state.json"));
+        let dir = profile_dir(&data_dir, cached_account.uid);
+        let search_history = Self::read_json(&dir.join("search_history.json")).unwrap_or_default();
+        let listening_history = Self::read_json(&dir.join("history.json")).unwrap_or_default();
+        let playback_state = Self::read_json(&dir.join("playback_state.json"));
 
-        Self {
+        Ok(Self {
+            vault,
+            writer: Mutex::new(()),
             data_dir,
             music_dir,
             cover_cache_dir,
@@ -140,7 +213,7 @@ impl AppStorage {
             search_history: RwLock::new(search_history),
             listening_history: RwLock::new(listening_history),
             playback_state: RwLock::new(playback_state),
-        }
+        })
     }
 
     fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
@@ -148,22 +221,13 @@ impl AppStorage {
         serde_json::from_str(&text).ok()
     }
 
-    async fn write_json_async<T: Serialize>(path: PathBuf, val: &T, private_mode: bool) {
-        let Ok(json) = serde_json::to_string_pretty(val) else {
-            return;
-        };
-        let tmp = path.with_extension("tmp");
-        if tokio::fs::write(&tmp, json).await.is_ok() {
-            #[cfg(unix)]
-            if private_mode {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                    .await;
-            }
-            #[cfg(not(unix))]
-            let _ = private_mode;
-            let _ = tokio::fs::rename(&tmp, &path).await;
-        }
+    async fn write_json_async<T: Serialize>(path: PathBuf, val: &T) -> io::Result<()> {
+        let bytes = serde_json::to_vec(val)?;
+        tokio::task::spawn_blocking(move || atomic_write(&path, &bytes)).await?
+    }
+
+    async fn profile_file(&self, name: &str) -> PathBuf {
+        profile_dir(&self.data_dir, self.cached_account.read().await.uid).join(name)
     }
 
     pub async fn get_token(&self) -> Option<String> {
@@ -181,44 +245,61 @@ impl AppStorage {
             .unwrap_or_default()
     }
 
-    pub async fn set_auth(&self, token: Option<String>, account: Option<AccountInfo>) {
-        let cleaned = token
+    pub async fn set_auth(
+        &self,
+        token: Option<String>,
+        account: Option<AccountInfo>,
+    ) -> io::Result<()> {
+        let _guard = self.writer.lock().await;
+        let token = token
             .map(|t| normalize_oauth_token(&t))
             .filter(|t| !t.is_empty());
-        let stored_account = if cleaned.is_some() {
-            account.unwrap_or_default()
-        } else {
-            AccountInfo::default()
-        };
-        *self.token.write().await = cleaned.clone();
-        *self.cached_account.write().await = stored_account.clone();
-        let store = AuthStore {
-            oauth_token: cleaned,
-            account: if stored_account.authenticated {
-                Some(stored_account)
-            } else {
-                None
-            },
-        };
-        Self::write_json_async(self.data_dir.join("auth.json"), &store, true).await;
-    }
-
-    pub async fn set_token(&self, token: Option<String>) {
-        let cur_acc = if token.is_some() {
-            Some(self.cached_account.read().await.clone())
-        } else {
-            None
-        };
-        self.set_auth(token, cur_acc).await;
+        let next = account
+            .filter(|a| token.is_some() && a.authenticated)
+            .unwrap_or_default();
+        if token.is_some() && next.uid.is_none() {
+            return Err(io::Error::other("Missing authenticated UID"));
+        }
+        if let Some(vault) = self.vault.clone() {
+            let path = self.data_dir.join("session.enc");
+            let session = AuthStore {
+                oauth_token: token.clone(),
+                account: Some(next.clone()),
+            };
+            tokio::task::spawn_blocking(move || {
+                if session.oauth_token.is_none() {
+                    return match std::fs::remove_file(path) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                        r => r,
+                    };
+                }
+                let blob = vault.seal(&serde_json::to_string(&session)?)?;
+                atomic_write(&path, blob.as_bytes())
+            })
+            .await??;
+        }
+        if next.uid != self.cached_account.read().await.uid {
+            let dir = profile_dir(&self.data_dir, next.uid);
+            *self.search_history.write().await =
+                Self::read_json(&dir.join("search_history.json")).unwrap_or_default();
+            *self.listening_history.write().await =
+                Self::read_json(&dir.join("history.json")).unwrap_or_default();
+            *self.playback_state.write().await = Self::read_json(&dir.join("playback_state.json"));
+        }
+        *self.cached_account.write().await = next;
+        *self.token.write().await = token;
+        Ok(())
     }
 
     pub async fn get_settings(&self) -> AppSettings {
         self.settings.read().await.clone()
     }
 
-    pub async fn save_settings(&self, new_settings: AppSettings) {
-        *self.settings.write().await = new_settings.clone();
-        Self::write_json_async(self.data_dir.join("settings.json"), &new_settings, false).await;
+    pub async fn save_settings(&self, new_settings: AppSettings) -> io::Result<()> {
+        let _guard = self.writer.lock().await;
+        Self::write_json_async(self.data_dir.join("settings.json"), &new_settings).await?;
+        *self.settings.write().await = new_settings;
+        Ok(())
     }
 
     pub async fn get_offline_tracks(&self) -> Vec<OfflineTrack> {
@@ -233,121 +314,126 @@ impl AppStorage {
             .iter()
             .find(|t| t.track.id == track_id)
             .cloned()?;
-        if tokio::fs::try_exists(&found.file_path).await.unwrap_or(false) {
+        if tokio::fs::try_exists(&found.file_path)
+            .await
+            .unwrap_or(false)
+        {
             Some(found)
         } else {
             None
         }
     }
 
-    pub async fn upsert_offline_track(&self, item: OfflineTrack) {
-        let snapshot = {
-            let mut list = self.offline_tracks.write().await;
-            list.retain(|x| x.track.id != item.track.id);
-            list.insert(0, item);
-            list.clone()
-        };
-        Self::write_json_async(self.data_dir.join("offline_tracks.json"), &snapshot, false).await;
+    pub async fn upsert_offline_track(&self, item: OfflineTrack) -> io::Result<()> {
+        let _guard = self.writer.lock().await;
+        let mut next = self.get_offline_tracks().await;
+        next.retain(|t| t.track.id != item.track.id);
+        next.insert(0, item);
+        Self::write_json_async(self.data_dir.join("offline_tracks.json"), &next).await?;
+        *self.offline_tracks.write().await = next;
+        Ok(())
     }
 
-    pub async fn delete_offline_track(&self, track_id: &str) -> bool {
-        let removed_and_snap = {
-            let mut list = self.offline_tracks.write().await;
-            if let Some(pos) = list.iter().position(|x| x.track.id == track_id) {
-                let removed = list.remove(pos);
-                Some((removed.file_path, list.clone()))
-            } else {
-                None
-            }
+    pub async fn delete_offline_track(&self, track_id: &str) -> io::Result<bool> {
+        let _guard = self.writer.lock().await;
+        let mut next = self.get_offline_tracks().await;
+        let Some(i) = next.iter().position(|t| t.track.id == track_id) else {
+            return Ok(false);
         };
-        if let Some((path, snap)) = removed_and_snap {
-            let _ = tokio::fs::remove_file(&path).await;
-            Self::write_json_async(self.data_dir.join("offline_tracks.json"), &snap, false).await;
-            true
-        } else {
-            false
+        let path = next.remove(i).file_path;
+        let shared = next.iter().any(|t| t.file_path == path);
+        Self::write_json_async(self.data_dir.join("offline_tracks.json"), &next).await?;
+        *self.offline_tracks.write().await = next;
+        if !shared {
+            remove_download(&path).await?;
         }
+        Ok(true)
     }
 
-    pub async fn delete_all_offline_tracks(&self) -> usize {
-        let (paths, count) = {
-            let mut list = self.offline_tracks.write().await;
-            let count = list.len();
-            let paths: Vec<String> = list.drain(..).map(|x| x.file_path).collect();
-            (paths, count)
-        };
-        for p in paths {
-            let _ = tokio::fs::remove_file(&p).await;
+    pub async fn delete_all_offline_tracks(&self) -> io::Result<usize> {
+        let _guard = self.writer.lock().await;
+        Self::write_json_async(
+            self.data_dir.join("offline_tracks.json"),
+            &Vec::<OfflineTrack>::new(),
+        )
+        .await?;
+        let old = std::mem::take(&mut *self.offline_tracks.write().await);
+        for t in &old {
+            remove_download(&t.file_path).await?;
         }
-        let empty: Vec<OfflineTrack> = Vec::new();
-        Self::write_json_async(self.data_dir.join("offline_tracks.json"), &empty, false).await;
-        count
+        Ok(old.len())
     }
 
     pub async fn get_search_history(&self) -> Vec<String> {
         self.search_history.read().await.clone()
     }
 
-    pub async fn push_search_history(&self, query: &str) {
+    pub async fn push_search_history(&self, query: &str) -> io::Result<()> {
+        let _guard = self.writer.lock().await;
+        let mut next = self.search_history.read().await.clone();
         let q = query.trim();
         if q.len() < 2 {
-            return;
+            return Ok(());
         }
-        let snap = {
-            let mut hist = self.search_history.write().await;
-            hist.retain(|x| !x.eq_ignore_ascii_case(q));
-            hist.insert(0, q.to_string());
-            hist.truncate(16);
-            hist.clone()
-        };
-        Self::write_json_async(self.data_dir.join("search_history.json"), &snap, false).await;
+        next.retain(|x| !x.eq_ignore_ascii_case(q));
+        next.insert(0, q.to_string());
+        next.truncate(16);
+        Self::write_json_async(self.profile_file("search_history.json").await, &next).await?;
+        *self.search_history.write().await = next;
+        Ok(())
     }
 
-    pub async fn remove_search_history_item(&self, query: &str) {
-        let q = query.trim();
-        let snap = {
-            let mut hist = self.search_history.write().await;
-            hist.retain(|x| !x.eq_ignore_ascii_case(q));
-            hist.clone()
-        };
-        Self::write_json_async(self.data_dir.join("search_history.json"), &snap, false).await;
+    pub async fn remove_search_history_item(&self, query: &str) -> io::Result<()> {
+        let _guard = self.writer.lock().await;
+        let mut next = self.search_history.read().await.clone();
+        next.retain(|x| !x.eq_ignore_ascii_case(query.trim()));
+        Self::write_json_async(self.profile_file("search_history.json").await, &next).await?;
+        *self.search_history.write().await = next;
+        Ok(())
     }
 
-    pub async fn clear_search_history(&self) {
-        self.search_history.write().await.clear();
-        let empty: Vec<String> = Vec::new();
-        Self::write_json_async(self.data_dir.join("search_history.json"), &empty, false).await;
+    pub async fn clear_search_history(&self) -> io::Result<()> {
+        let _guard = self.writer.lock().await;
+        let mut next = self.search_history.read().await.clone();
+        next.clear();
+        Self::write_json_async(self.profile_file("search_history.json").await, &next).await?;
+        *self.search_history.write().await = next;
+        Ok(())
     }
 
     pub async fn get_history(&self) -> Vec<Track> {
         self.listening_history.read().await.clone()
     }
 
-    pub async fn push_history(&self, track: Track) {
+    pub async fn push_history(&self, track: Track) -> io::Result<()> {
+        let _guard = self.writer.lock().await;
+        let mut next = self.listening_history.read().await.clone();
         if track.id.is_empty() {
-            return;
+            return Ok(());
         }
-        let snap = {
-            let mut hist = self.listening_history.write().await;
-            hist.retain(|x| x.id != track.id);
-            hist.insert(0, track);
-            hist.truncate(100);
-            hist.clone()
-        };
-        Self::write_json_async(self.data_dir.join("history.json"), &snap, false).await;
+        next.retain(|x| x.id != track.id);
+        next.insert(0, track);
+        next.truncate(100);
+        Self::write_json_async(self.profile_file("history.json").await, &next).await?;
+        *self.listening_history.write().await = next;
+        Ok(())
     }
 
-    pub async fn clear_history(&self) {
-        self.listening_history.write().await.clear();
-        let empty: Vec<Track> = Vec::new();
-        Self::write_json_async(self.data_dir.join("history.json"), &empty, false).await;
+    pub async fn clear_history(&self) -> io::Result<()> {
+        let _guard = self.writer.lock().await;
+        let mut next = self.listening_history.read().await.clone();
+        next.clear();
+        Self::write_json_async(self.profile_file("history.json").await, &next).await?;
+        *self.listening_history.write().await = next;
+        Ok(())
     }
 
     pub async fn get_playback_state(&self) -> Option<PlaybackSnapshot> {
         self.playback_state.read().await.clone()
     }
 
-    pub async fn save_playback_state(&self, mut snap: PlaybackSnapshot) {
+    pub async fn save_playback_state(&self, mut snap: PlaybackSnapshot) -> io::Result<()> {
+        let _guard = self.writer.lock().await;
         if snap.queue.len() > 100 {
             let idx = (snap.queue_index.max(0) as usize).min(snap.queue.len() - 1);
             let end = (idx + 75).min(snap.queue.len()).max(100);
@@ -359,9 +445,15 @@ impl AppStorage {
         {
             let cur = self.playback_state.read().await;
             if let Some(prev) = cur.as_ref() {
-                let same_track = prev.queue.get(prev.queue_index.max(0) as usize).map(|t| &t.id)
-                    == snap.queue.get(snap.queue_index.max(0) as usize).map(|t| &t.id);
-                if same_track
+                if prev
+                    .queue
+                    .iter()
+                    .map(|t| &t.id)
+                    .eq(snap.queue.iter().map(|t| &t.id))
+                    && prev.source_title == snap.source_title
+                    && prev.is_vibe_mode == snap.is_vibe_mode
+                    && prev.vibe_session_id == snap.vibe_session_id
+                    && prev.vibe_batch_id == snap.vibe_batch_id
                     && prev.queue_index == snap.queue_index
                     && prev.queue.len() == snap.queue.len()
                     && prev.repeat == snap.repeat
@@ -369,22 +461,45 @@ impl AppStorage {
                     && prev.speed_idx == snap.speed_idx
                     && (prev.position_ms / 2000) == (snap.position_ms / 2000)
                 {
-                    return;
+                    return Ok(());
                 }
             }
         }
-        *self.playback_state.write().await = Some(snap.clone());
-        Self::write_json_async(self.data_dir.join("playback_state.json"), &snap, false).await;
+        Self::write_json_async(self.profile_file("playback_state.json").await, &snap).await?;
+        *self.playback_state.write().await = Some(snap);
+        Ok(())
+    }
+
+    pub async fn cached_home(&self, uid: Option<u64>) -> Option<HomeFeed> {
+        let path = profile_dir(&self.data_dir, uid).join("home.json");
+        serde_json::from_slice(&tokio::fs::read(path).await.ok()?).ok()
+    }
+
+    pub async fn save_home(&self, uid: Option<u64>, mut feed: HomeFeed) -> io::Result<()> {
+        // Only a preview. A radio session must always be negotiated afresh.
+        feed.vibe_session_id = None;
+        feed.vibe_batch_id = None;
+        feed.vibe_tracks.truncate(8);
+        let _guard = self.writer.lock().await;
+        Self::write_json_async(profile_dir(&self.data_dir, uid).join("home.json"), &feed).await
     }
 
     pub async fn get_cached_collection(&self) -> Option<CollectionData> {
-        let path = self.data_dir.join("collection_cache.json");
-        let text = tokio::fs::read_to_string(path).await.ok()?;
-        serde_json::from_str(&text).ok()
+        let uid = self.cached_account.read().await.uid?;
+        let path = profile_dir(&self.data_dir, Some(uid)).join("collection_cache.json");
+        serde_json::from_slice(&tokio::fs::read(path).await.ok()?).ok()
     }
 
-    pub async fn save_cached_collection(&self, col: &CollectionData) {
-        Self::write_json_async(self.data_dir.join("collection_cache.json"), col, false).await;
+    pub async fn save_cached_collection(&self, col: &CollectionData) -> io::Result<()> {
+        let _guard = self.writer.lock().await;
+        if let Some(uid) = self.cached_account.read().await.uid {
+            Self::write_json_async(
+                profile_dir(&self.data_dir, Some(uid)).join("collection_cache.json"),
+                col,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     pub async fn clear_stream_cache(&self) -> u64 {
@@ -474,13 +589,19 @@ impl AppStorage {
     }
 
     pub async fn save_offline_cover(&self, cover_uri: &str, size: &str, bytes: &[u8]) {
-        let clean = cover_uri.trim_start_matches("https://").trim_start_matches("http://");
+        let clean = cover_uri
+            .trim_start_matches("https://")
+            .trim_start_matches("http://");
         let name = cover_cache_filename(size, clean);
         let path = self.offline_covers_dir.join(name);
         let _ = tokio::fs::write(path, bytes).await;
     }
 
-    pub async fn read_any_cached_cover(&self, cover_uri: &str, preferred_size: &str) -> Option<Vec<u8>> {
+    pub async fn read_any_cached_cover(
+        &self,
+        cover_uri: &str,
+        preferred_size: &str,
+    ) -> Option<Vec<u8>> {
         let clean = cover_uri
             .trim()
             .trim_start_matches("https://")
@@ -497,6 +618,13 @@ impl AppStorage {
             }
         }
         None
+    }
+}
+
+async fn remove_download(path: &str) -> io::Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
     }
 }
 
@@ -534,7 +662,12 @@ fn dir_size_count(dir: &Path) -> (u64, usize) {
             if let Ok(meta) = entry.metadata() {
                 if meta.is_file() {
                     bytes += meta.len();
-                    count += 1;
+                    if !matches!(
+                        entry.path().extension().and_then(|e| e.to_str()),
+                        Some("json" | "tmp")
+                    ) {
+                        count += 1;
+                    }
                 }
             }
         }

@@ -249,18 +249,13 @@ impl Default for ColorPalette {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioQuality {
+    #[default]
     Lossless,
     Nq,
     Lq,
-}
-
-impl Default for AudioQuality {
-    fn default() -> Self {
-        Self::Lossless
-    }
 }
 
 impl AudioQuality {
@@ -364,7 +359,7 @@ fn default_glass_edge() -> u32 {
     39
 }
 fn default_glass_dark() -> u32 {
-    30
+    0
 }
 fn default_font() -> String {
     "system".to_string()

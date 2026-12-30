@@ -1,6 +1,7 @@
 # Copy this file to .cargo/config.toml and set paths to your Android NDK toolchain.
 
 [target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384", "-C", "link-arg=-Wl,-z,common-page-size=16384"]
 linker = "<ANDROID_NDK>/toolchains/llvm/prebuilt/<HOST>/bin/aarch64-linux-android26-clang"
 ar = "<ANDROID_NDK>/toolchains/llvm/prebuilt/<HOST>/bin/llvm-ar"
 

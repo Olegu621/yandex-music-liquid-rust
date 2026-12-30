@@ -13,8 +13,6 @@ import android.content.ServiceConnection
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -26,7 +24,6 @@ import android.os.PowerManager
 import android.os.Process
 import android.os.StatFs
 import android.provider.Settings
-import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
@@ -37,10 +34,6 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
-import android.widget.ImageView
-import android.widget.LinearLayout
-import android.widget.ProgressBar
-import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -55,8 +48,17 @@ import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener {
 
+    @Volatile private var engineUrl = ""
+    private val queueVersion = java.util.concurrent.atomic.AtomicLong()
+    private val preferLite by lazy {
+        val manager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val mem = ActivityManager.MemoryInfo()
+        manager.getMemoryInfo(mem)
+        manager.isLowRamDevice || mem.totalMem <= 4200L * 1024 * 1024
+    }
     private lateinit var webView: WebView
-    private var splashView: View? = null
+    private var pageReady = false
+    private var releaseLaunchScreen: (() -> Unit)? = null
     private var audioService: AudioPlaybackService? = null
     private var isBound = false
     private var topInsetDp = 24
@@ -93,6 +95,38 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
     @SuppressLint("SetJavaScriptEnabled", "SourceLockedOrientationActivity")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Start native I/O while Chromium and the view hierarchy are being created.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            splashScreen.setOnExitAnimationListener { splash ->
+                if (pageReady) splash.remove() else {
+                    releaseLaunchScreen = { splash.remove() }
+                    window.decorView.postDelayed({ markPageReady() }, 1800)
+                }
+            }
+        }
+        bootExecutor.execute {
+            val dataDir = File(filesDir, "ym_rust_data").apply { mkdirs() }
+            val musicDir = resolveMusicDirectory()
+            musicStoragePath = musicDir.absolutePath
+
+            val port = RustBridge.nativeStartEngine(dataDir.absolutePath, musicDir.absolutePath, SessionVault())
+            val base = RustBridge.nativeBaseUrl()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (port > 0 && base != null) {
+                    engineUrl = "$base/"
+                    webView.loadUrl(engineUrl)
+                } else {
+                    markPageReady()
+                    webView.loadData(
+                        "<html><body style='background:#06070A;color:#fff;font-family:sans-serif;padding:40px'><h2>Rust Engine init error ($port)</h2></body></html>",
+                        "text/html",
+                        "utf-8"
+                    )
+                }
+            }
+        }
 
         // Default portrait lock for ergonomic one-handed phone use (toggleable in Settings)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -139,17 +173,29 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
                 databaseEnabled = true
                 mediaPlaybackRequiresUserGesture = false
                 allowFileAccess = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                allowContentAccess = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 cacheMode = WebSettings.LOAD_DEFAULT
             }
 
             addJavascriptInterface(JsBridge(), "AndroidBridge")
             webChromeClient = WebChromeClient()
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: android.webkit.WebResourceRequest): Boolean {
+                    return !request.isForMainFrame || request.url.toString() != engineUrl
+                }
+
+                override fun onPageCommitVisible(view: WebView, url: String) {
+                    if (url == engineUrl) {
+                        pushInsetsToJs()
+                        markPageReady()
+                    }
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     pushInsetsToJs()
-                    dismissSplashSmoothly()
+                    markPageReady()
                     if (pendingOpenPlayer) {
                         pendingOpenPlayer = false
                         webView.evaluateJavascript(
@@ -161,11 +207,7 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
             }
         }
 
-        val splash = buildNativeSplash()
-        splashView = splash
-
         rootContainer.addView(webView)
-        rootContainer.addView(splash)
         setContentView(rootContainer)
 
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { _, insets ->
@@ -197,26 +239,6 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
         val svcIntent = Intent(this, AudioPlaybackService::class.java)
         startService(svcIntent)
         bindService(svcIntent, serviceConnection, Context.BIND_AUTO_CREATE)
-
-        bootExecutor.execute {
-            val dataDir = File(filesDir, "ym_rust_data").apply { mkdirs() }
-            val musicDir = resolveMusicDirectory()
-            musicStoragePath = musicDir.absolutePath
-
-            val port = RustBridge.nativeStartEngine(dataDir.absolutePath, musicDir.absolutePath)
-            runOnUiThread {
-                if (port > 0) {
-                    webView.loadUrl("http://127.0.0.1:$port/")
-                } else {
-                    dismissSplashSmoothly()
-                    webView.loadData(
-                        "<html><body style='background:#06070A;color:#fff;font-family:sans-serif;padding:40px'><h2>Rust Engine init error ($port)</h2></body></html>",
-                        "text/html",
-                        "utf-8"
-                    )
-                }
-            }
-        }
     }
 
     private fun resolveMusicDirectory(): File {
@@ -231,76 +253,10 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
         return File(base, "YandexMusic").apply { mkdirs() }
     }
 
-    private fun buildNativeSplash(): View {
-        val d = resources.displayMetrics.density
-        val wrap = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#06070A"))
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-        val badgeSize = (72 * d).toInt()
-        val badge = FrameLayout(this).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                colors = intArrayOf(Color.parseColor("#48A9FF"), Color.parseColor("#8B5CF6"))
-                orientation = GradientDrawable.Orientation.TL_BR
-            }
-            layoutParams = LinearLayout.LayoutParams(badgeSize, badgeSize).apply {
-                bottomMargin = (18 * d).toInt()
-            }
-        }
-        val icon = ImageView(this).apply {
-            setImageResource(R.drawable.ic_music_note)
-            setColorFilter(Color.WHITE)
-            val pad = (18 * d).toInt()
-            setPadding(pad, pad, pad, pad)
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-        badge.addView(icon)
-
-        val title = TextView(this).apply {
-            text = "Яндекс Музыка"
-            setTextColor(Color.WHITE)
-            textSize = 20f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            gravity = Gravity.CENTER
-        }
-        val sub = TextView(this).apply {
-            text = "Запуск движка…"
-            setTextColor(Color.argb(140, 255, 255, 255))
-            textSize = 13f
-            gravity = Gravity.CENTER
-            setPadding(0, (6 * d).toInt(), 0, (22 * d).toInt())
-        }
-        val spinner = ProgressBar(this).apply {
-            isIndeterminate = true
-            layoutParams = LinearLayout.LayoutParams((28 * d).toInt(), (28 * d).toInt())
-        }
-
-        wrap.addView(badge)
-        wrap.addView(title)
-        wrap.addView(sub)
-        wrap.addView(spinner)
-        return wrap
-    }
-
-    private fun dismissSplashSmoothly() {
-        val sv = splashView ?: return
-        splashView = null
-        sv.animate()
-            .alpha(0f)
-            .setDuration(240L)
-            .withEndAction {
-                (sv.parent as? ViewGroup)?.removeView(sv)
-            }
-            .start()
+    private fun markPageReady() {
+        pageReady = true
+        releaseLaunchScreen?.invoke()
+        releaseLaunchScreen = null
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -473,6 +429,14 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
         }
     }
 
+    override fun onEffectUnavailable(effect: String) {
+        runOnUiThread {
+            if (!isDestroyed) webView.evaluateJavascript(
+                "window.__onEffectUnavailable?.(${JSONObject.quote(effect)})", null
+            )
+        }
+    }
+
     override fun onPlaybackError(message: String) {
         runOnUiThread {
             if (!::webView.isInitialized) return@runOnUiThread
@@ -521,13 +485,19 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
             album: String,
             coverUrl: String,
             durationMs: Long,
-            liked: Boolean
+            liked: Boolean,
+            resumeAtMs: Long
         ) {
             runOnUiThread {
                 maybeAskNotificationPermission()
-                audioService?.playStream(trackId, url, title, artist, album, coverUrl, durationMs, liked)
+                if (!url.startsWith(engineUrl + "stream/")) return@runOnUiThread
+                if (coverUrl.isNotEmpty() && !coverUrl.startsWith(engineUrl + "cover/")) return@runOnUiThread
+                audioService?.playStream(trackId, url, title, artist, album, coverUrl, durationMs, liked, resumeAtMs)
             }
         }
+
+        @JavascriptInterface
+        fun preferLiteGraphics(): Boolean = preferLite
 
         @JavascriptInterface
         fun syncQueue(
@@ -539,8 +509,30 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
             vibeSessionId: String,
             vibeSeed: String
         ) {
-            runOnUiThread {
-                audioService?.syncQueue(baseUrl, queueJson, index, repeat, isVibe, vibeSessionId, vibeSeed)
+            if (baseUrl + "/" != engineUrl || bootExecutor.isShutdown) return
+            val version = queueVersion.incrementAndGet()
+            bootExecutor.execute {
+                if (queueVersion.get() != version) return@execute
+                val parsed = try {
+                    AudioPlaybackService.parseQueue(queueJson, baseUrl)
+                } catch (_: Exception) { return@execute }
+                runOnUiThread {
+                    if (queueVersion.get() == version && !isDestroyed) {
+                        audioService?.syncQueue(baseUrl, parsed, index, repeat, isVibe, vibeSessionId, vibeSeed)
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun setQueueCursor(index: Int, id: String) {
+            if (bootExecutor.isShutdown) return
+            val version = queueVersion.get()
+            // Serialize with the initial parse, including very fast next/previous gestures.
+            bootExecutor.execute {
+                runOnUiThread {
+                    if (queueVersion.get() == version && !isDestroyed) audioService?.setQueueCursor(index, id)
+                }
             }
         }
 
@@ -577,6 +569,11 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
         @JavascriptInterface
         fun seekTo(ms: Long) {
             runOnUiThread { audioService?.seekTo(ms) }
+        }
+
+        @JavascriptInterface
+        fun setTrackEffects(bass: Int, room: Int, pitch: Float, speed: Float) {
+            runOnUiThread { audioService?.setTrackEffects(bass, room, pitch, speed) }
         }
 
         @JavascriptInterface
@@ -731,33 +728,12 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
         }
 
         @JavascriptInterface
-        fun openOAuthLogin() {
+        fun resetSession() {
+            queueVersion.incrementAndGet()
             runOnUiThread {
-                OAuthLoginDialog(
-                    context = this@MainActivity,
-                    onTokenCaptured = { token ->
-                        if (::webView.isInitialized) {
-                            val safeTok = JSONObject.quote(token)
-                            webView.evaluateJavascript(
-                                "window.__onOAuthComplete && window.__onOAuthComplete($safeTok);",
-                                null
-                            )
-                        }
-                    },
-                    onSwitchToDeviceCode = {
-                        webView.evaluateJavascript(
-                            "window.__openDeviceAuth && window.__openDeviceAuth();",
-                            null
-                        )
-                    }
-                ).show()
-            }
-        }
-
-        @JavascriptInterface
-        fun clearOAuthCookies() {
-            runOnUiThread {
-                OAuthLoginDialog.clearYandexCookies()
+                audioService?.resetSession()
+                webView.clearHistory()
+                webView.reload()
             }
         }
 
@@ -810,6 +786,7 @@ class MainActivity : AppCompatActivity(), AudioPlaybackService.PlaybackListener 
             unbindService(serviceConnection)
             isBound = false
         }
+        queueVersion.incrementAndGet()
         bootExecutor.shutdownNow()
         super.onDestroy()
     }

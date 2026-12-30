@@ -6,6 +6,7 @@ use tokio::sync::RwLock;
 const MAX_PALETTES: usize = 192;
 
 /// Extracts a rich 4-color Liquid Glass aura palette from album cover bytes with bounded LRU cache.
+#[derive(Default)]
 pub struct PaletteCache {
     cache: RwLock<(HashMap<String, ColorPalette>, VecDeque<String>)>,
 }
@@ -24,8 +25,10 @@ impl PaletteCache {
     pub async fn insert(&self, key: String, palette: ColorPalette) {
         let mut guard = self.cache.write().await;
         let (ref mut map, ref mut lru) = *guard;
-        if map.contains_key(&key) {
-            map.insert(key, palette);
+        if let Some(entry) = map.get_mut(&key) {
+            *entry = palette;
+            lru.retain(|k| k != &key);
+            lru.push_back(key);
             return;
         }
         while map.len() >= MAX_PALETTES {
@@ -53,7 +56,8 @@ pub fn extract_palette_from_bytes(bytes: &[u8]) -> ColorPalette {
     let small = img.resize_exact(28, 28, FilterType::Triangle).to_rgb8();
 
     // Bucket pixels into quantized 4-bit-per-channel color bins
-    let mut buckets: HashMap<(u8, u8, u8), (u64, u64, u64, u64)> = HashMap::new();
+    type Histogram = HashMap<(u8, u8, u8), (u64, u64, u64, u64)>;
+    let mut buckets: Histogram = HashMap::new();
     for pixel in small.pixels() {
         let [r, g, b] = pixel.0;
         let key = (r >> 4, g >> 4, b >> 4);
@@ -80,10 +84,7 @@ pub fn extract_palette_from_bytes(bytes: &[u8]) -> ColorPalette {
 
     candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-    let primary_raw = candidates
-        .first()
-        .map(|c| c.0)
-        .unwrap_or([74, 158, 255]);
+    let primary_raw = candidates.first().map(|c| c.0).unwrap_or([74, 158, 255]);
 
     // Pick secondary color sufficiently distinct in RGB space
     let secondary_raw = candidates

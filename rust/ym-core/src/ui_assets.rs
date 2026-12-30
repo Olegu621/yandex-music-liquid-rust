@@ -4,4 +4,7 @@
 pub const INDEX_HTML: &str = include_str!("../../../ui/index.html");
 pub const STYLES_CSS: &str = include_str!("../../../ui/styles.css");
 pub const SHADER_JS: &str = include_str!("../../../ui/shader.js");
+pub const EFFECTS_JS: &str = include_str!("../../../ui/effects.js");
 pub const APP_JS: &str = include_str!("../../../ui/app.js");
+
+pub const DEVICE_LOGIN_JS: &str = include_str!("../../../ui/device-login.js");

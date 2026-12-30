@@ -1,52 +1,66 @@
-$ErrorActionPreference = "Stop"
+param(
+    [ValidateSet('Debug', 'Release')][string]$Variant = 'Debug',
+    [switch]$OptimizeNative,
+    [switch]$Offline,
+    [switch]$Lint
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$android = Join-Path $root 'android'
+$sdk = $env:ANDROID_HOME
+if (-not $sdk) { $sdk = $env:ANDROID_SDK_ROOT }
+if (-not $sdk -or -not (Test-Path -LiteralPath $sdk)) { throw 'Set ANDROID_HOME to the Android SDK path.' }
+if (-not $env:JAVA_HOME -or -not (Test-Path -LiteralPath "$env:JAVA_HOME\bin\java.exe")) { throw 'Set JAVA_HOME to JDK 17.' }
+$ndk = $env:ANDROID_NDK_HOME
+if (-not $ndk) {
+    $ndk = (Get-ChildItem -LiteralPath "$sdk\ndk" -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1).FullName
+}
+$bin = Join-Path $ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin'
+if (-not (Test-Path -LiteralPath "$bin\llvm-ar.exe")) { throw 'Set ANDROID_NDK_HOME to an installed NDK.' }
+if ($Variant -eq 'Release' -and (-not $env:YM_KEYSTORE -or -not $env:YM_KS_PASS)) { throw 'Set YM_KEYSTORE and YM_KS_PASS for Release.' }
+$env:ANDROID_HOME = $sdk
+$env:ANDROID_SDK_ROOT = $sdk
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$bin;$env:JAVA_HOME\bin;$env:PATH"
+$env:CC_aarch64_linux_android = "$bin\aarch64-linux-android26-clang.cmd"
+$env:CC_armv7_linux_androideabi = "$bin\armv7a-linux-androideabi26-clang.cmd"
+$env:AR_aarch64_linux_android = "$bin\llvm-ar.exe"
+$env:AR_armv7_linux_androideabi = "$bin\llvm-ar.exe"
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $env:CC_aarch64_linux_android
+$env:CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER = $env:CC_armv7_linux_androideabi
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = '-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384'
+$target = Join-Path $root 'target'
+$profile = $Variant.ToLowerInvariant()
+$cargoArgs = @('build','--locked','--target-dir',$target,'-p','ym-android','--target','aarch64-linux-android','--target','armv7-linux-androideabi')
+$gradleArgs = @('-p',$android,":app:assemble$Variant")
+$nativeProfile = if ($Variant -eq 'Release' -or $OptimizeNative) { 'release' } else { 'debug' }
+if ($nativeProfile -eq 'release') { $cargoArgs += '--release' }
+if ($Offline) { $cargoArgs += '--offline'; $gradleArgs += '--offline' }
+if ($Lint) { $gradleArgs += ":app:lint$Variant" }
 
-$Root = Split-Path -Parent $PSScriptRoot
-$AndroidDir = Join-Path $Root "android"
-$JniLibs = Join-Path $AndroidDir "app\src\main\jniLibs"
-$JdkHome = "C:\Users\admin\AppData\Local\Programs\jdk-17-openstation"
-$AndroidSdk = "C:\Users\admin\AppData\Local\Android\Sdk"
-$GradleBat = "C:\Users\admin\.gradle\wrapper\dists\gradle-8.9-bin\90cnw93cvbtalezasaz0blq0a\gradle-8.9\bin\gradle.bat"
-
-$env:PATH = "$env:USERPROFILE\.cargo\bin;$JdkHome\bin;$env:PATH"
-$env:JAVA_HOME = $JdkHome
-$env:ANDROID_HOME = $AndroidSdk
-$env:ANDROID_SDK_ROOT = $AndroidSdk
-
-Push-Location $Root
+Push-Location $root
 try {
-    Write-Host "=== 1. Compiling Rust Native Core for arm64-v8a ===" -ForegroundColor Cyan
-    cargo build --release -p ym-android --target aarch64-linux-android
-
-    Write-Host "=== 2. Compiling Rust Native Core for armeabi-v7a ===" -ForegroundColor Cyan
-    cargo build --release -p ym-android --target armv7-linux-androideabi
-
-    New-Item -ItemType Directory -Force -Path (Join-Path $JniLibs "arm64-v8a") | Out-Null
-    New-Item -ItemType Directory -Force -Path (Join-Path $JniLibs "armeabi-v7a") | Out-Null
-
-    Copy-Item -Force (Join-Path $Root "target\aarch64-linux-android\release\libym_liquid.so") (Join-Path $JniLibs "arm64-v8a\libym_liquid.so")
-    Copy-Item -Force (Join-Path $Root "target\armv7-linux-androideabi\release\libym_liquid.so") (Join-Path $JniLibs "armeabi-v7a\libym_liquid.so")
-
-    $Keystore = Join-Path $AndroidDir "ym-olegu621.keystore"
-    if (-not (Test-Path $Keystore)) {
-        Write-Host "=== 3. Generating Release Signing Keystore ===" -ForegroundColor Cyan
-        & "$JdkHome\bin\keytool.exe" -genkeypair -v -keystore $Keystore -storetype PKCS12 `
-            -keyalg RSA -keysize 2048 -validity 10000 -alias ymrust `
-            -storepass olegu621ym2026 -keypass olegu621ym2026 `
-            -dname "CN=Olegu621, OU=YandexMusicRust, O=Olegu621, L=Moscow, S=Moscow, C=RU"
+    & cargo @cargoArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Cargo build failed.' }
+    $targets = @{ 'arm64-v8a' = 'aarch64-linux-android'; 'armeabi-v7a' = 'armv7-linux-androideabi' }
+    foreach ($abi in $targets.Keys) {
+        $lib = Join-Path $target "$($targets[$abi])\$nativeProfile\libym_liquid.so"
+        if ($abi -eq 'arm64-v8a') {
+            $segments = & "$bin\llvm-readelf.exe" -lW $lib
+            if ($LASTEXITCODE -ne 0) { throw 'Could not read ELF headers.' }
+            $loads = @($segments | Where-Object { $_ -match '^\s*LOAD\s' })
+            if (-not $loads.Count) { throw 'Missing LOAD segments.' }
+            foreach ($line in $loads) {
+                if ([Convert]::ToUInt64(($line.Trim() -split '\s+')[-1], 16) -lt 16384) { throw '16 KB ELF alignment required.' }
+            }
+        }
+        $dest = New-Item -ItemType Directory -Force -Path "$android\app\src\main\jniLibs\$abi"
+        Copy-Item -LiteralPath $lib -Destination $dest.FullName -Force
     }
-
-    Write-Host "=== 4. Building Signed Release APK with Gradle ===" -ForegroundColor Cyan
-    Push-Location $AndroidDir
-    try {
-        & $GradleBat clean assembleRelease --no-daemon
-    } finally {
-        Pop-Location
-    }
-
-    $ApkSrc = Join-Path $AndroidDir "app\build\outputs\apk\release\app-release.apk"
-    $ApkDst = Join-Path $Root "YandexMusic-Rust-LiquidGlass.apk"
-    Copy-Item -Force $ApkSrc $ApkDst
-    Write-Host "=== DONE! Signed APK ready at: $ApkDst ===" -ForegroundColor Green
+    & "$android\gradlew.bat" @gradleArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Gradle build failed.' }
+    $out = Join-Path $root "YandexMusic-Rust-LiquidGlass-$profile.apk"
+    Copy-Item -LiteralPath "$android\app\build\outputs\apk\$profile\app-$profile.apk" -Destination $out -Force
+    Write-Host "APK: $out"
 } finally {
     Pop-Location
 }

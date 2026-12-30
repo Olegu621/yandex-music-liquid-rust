@@ -11,8 +11,8 @@ android {
         applicationId = "ru.olegu621.yandexmusic"
         minSdk = 26
         targetSdk = 34
-        versionCode = 104
-        versionName = "1.0.4-rust"
+        versionCode = 105
+        versionName = "1.0.5-rust"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -21,13 +21,10 @@ android {
 
     signingConfigs {
         create("release") {
-            val ks = rootProject.file("ym-olegu621.keystore")
-            if (ks.exists()) {
-                storeFile = ks
-                storePassword = System.getenv("YM_KS_PASS") ?: "olegu621ym2026"
-                keyAlias = "ymrust"
-                keyPassword = System.getenv("YM_KS_PASS") ?: "olegu621ym2026"
-            }
+            storeFile = System.getenv("YM_KEYSTORE")?.takeIf { it.isNotBlank() }?.let { rootProject.file(it) }
+            storePassword = System.getenv("YM_KS_PASS")
+            keyAlias = System.getenv("YM_KEY_ALIAS") ?: "ymrust"
+            keyPassword = System.getenv("YM_KEY_PASS") ?: storePassword
         }
     }
 
@@ -35,18 +32,15 @@ android {
         release {
             isMinifyEnabled = false
             isShrinkResources = false
-            val ks = rootProject.file("ym-olegu621.keystore")
-            signingConfig = if (ks.exists()) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
         }
         debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
             isMinifyEnabled = false
         }
     }
@@ -72,4 +66,18 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.media:media:1.7.0")
     implementation("androidx.webkit:webkit:1.12.1")
+}
+
+// Release tasks must not silently produce a debug-signed or unsigned package.
+val requireReleaseCredentials by tasks.registering {
+    doLast {
+        val key = android.signingConfigs.getByName("release")
+        check(key.storeFile?.isFile == true && !key.storePassword.isNullOrBlank() &&
+            !key.keyPassword.isNullOrBlank() && !key.keyAlias.isNullOrBlank()) {
+            "Release requires YM_KEYSTORE, YM_KS_PASS and a valid key alias."
+        }
+    }
+}
+tasks.configureEach {
+    if (name == "preReleaseBuild") dependsOn(requireReleaseCredentials)
 }

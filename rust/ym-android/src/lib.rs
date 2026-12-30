@@ -1,5 +1,43 @@
+use jni::objects::{GlobalRef, JObject, JValue};
 use jni::objects::{JClass, JString};
-use jni::sys::{jboolean, jint, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jint, jstring};
+use std::io;
+use ym_core::storage::CredentialVault;
+
+struct AndroidVault(jni::JavaVM, GlobalRef);
+
+impl AndroidVault {
+    fn invoke(&self, method: &str, value: &str) -> io::Result<String> {
+        let mut env = self.0.attach_current_thread().map_err(io::Error::other)?;
+        let result = env.with_local_frame(8, |env| -> jni::errors::Result<String> {
+            let input = env.new_string(value)?;
+            let out = env
+                .call_method(
+                    self.1.as_obj(),
+                    method,
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&input)],
+                )?
+                .l()?;
+            let text = JString::from(out);
+            let result: String = env.get_string(&text)?.into();
+            Ok(result)
+        });
+        if result.is_err() {
+            let _ = env.exception_clear();
+        }
+        result.map_err(io::Error::other)
+    }
+}
+impl CredentialVault for AndroidVault {
+    fn seal(&self, s: &str) -> io::Result<String> {
+        self.invoke("seal", s)
+    }
+    fn open(&self, s: &str) -> io::Result<String> {
+        self.invoke("open", s)
+    }
+}
+
 use jni::JNIEnv;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -9,6 +47,7 @@ use ym_core::server::AppState;
 struct AndroidEngine {
     runtime: Runtime,
     port: u16,
+    base_url: String,
     state: Arc<AppState>,
 }
 
@@ -20,6 +59,7 @@ pub extern "system" fn Java_ru_olegu621_yandexmusic_RustBridge_nativeStartEngine
     _class: JClass,
     data_dir: JString,
     music_dir: JString,
+    vault: JObject,
 ) -> jint {
     android_logger::init_once(
         android_logger::Config::default()
@@ -55,10 +95,14 @@ pub extern "system" fn Java_ru_olegu621_yandexmusic_RustBridge_nativeStartEngine
         }
     };
 
-    let handle = match rt.block_on(ym_core::start_engine(
+    let (Ok(vm), Ok(reference)) = (env.get_java_vm(), env.new_global_ref(vault)) else {
+        return -5;
+    };
+    let handle = match rt.block_on(ym_core::start_with_vault(
         PathBuf::from(data_str),
         PathBuf::from(music_str),
         0,
+        Some(Arc::new(AndroidVault(vm, reference))),
     )) {
         Ok(h) => h,
         Err(e) => {
@@ -72,6 +116,7 @@ pub extern "system" fn Java_ru_olegu621_yandexmusic_RustBridge_nativeStartEngine
 
     let _ = ENGINE.set(AndroidEngine {
         runtime: rt,
+        base_url: handle.base_url,
         port,
         state: handle.state,
     });
@@ -80,35 +125,15 @@ pub extern "system" fn Java_ru_olegu621_yandexmusic_RustBridge_nativeStartEngine
 }
 
 #[no_mangle]
-pub extern "system" fn Java_ru_olegu621_yandexmusic_RustBridge_nativeSetOAuthToken(
-    mut env: JNIEnv,
+pub extern "system" fn Java_ru_olegu621_yandexmusic_RustBridge_nativeBaseUrl(
+    env: JNIEnv,
     _class: JClass,
-    token: JString,
-) -> jboolean {
-    let Some(engine) = ENGINE.get() else {
-        return JNI_FALSE;
-    };
-    let tok_str: String = match env.get_string(&token) {
-        Ok(s) => s.into(),
-        Err(_) => return JNI_FALSE,
-    };
-    let state = engine.state.clone();
-    let ok = engine
-        .runtime
-        .block_on(async move { state.authenticate_with_token(&tok_str).await.is_ok() });
-    if ok {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_ru_olegu621_yandexmusic_RustBridge_nativeGetPort(
-    _env: JNIEnv,
-    _class: JClass,
-) -> jint {
-    ENGINE.get().map(|e| e.port as jint).unwrap_or(0)
+) -> jstring {
+    ENGINE
+        .get()
+        .and_then(|e| env.new_string(&e.base_url).ok())
+        .map(JString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]

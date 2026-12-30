@@ -5,8 +5,7 @@ object RustBridge {
         System.loadLibrary("ym_liquid")
     }
 
-    external fun nativeStartEngine(dataDir: String, musicDir: String): Int
-    external fun nativeSetOAuthToken(token: String): Boolean
-    external fun nativeGetPort(): Int
+    external fun nativeStartEngine(dataDir: String, musicDir: String, vault: SessionVault): Int
+    external fun nativeBaseUrl(): String?
     external fun nativeTrimMemory()
 }
